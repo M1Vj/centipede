@@ -341,7 +341,9 @@ describe("ProblemForm validation logic", () => {
     const preview = screen.getByRole("region", { name: "Mathlete-visible preview" });
     expect(preview).toBeInTheDocument();
     expect(preview).toHaveTextContent("Mathlete-visible preview");
-    expect(preview).toHaveTextContent("Compute 11 \\pmod{12}.");
+    await waitFor(() => {
+      expect(preview).toHaveTextContent("Compute 11 \\pmod{12}.");
+    });
   });
 
   test("ignores late save completion after unmount to avoid exit-flow runtime errors", async () => {
