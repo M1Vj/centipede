@@ -228,7 +228,7 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
     return nextAnswers;
   }
 
-  const applyPageData = useEffectEvent((data: ArenaPageData, options: ApplyPageDataOptions = {}) => {
+  function applyPageData(data: ArenaPageData, options: ApplyPageDataOptions = {}) {
     const preservePending = Boolean(options.preservePending && data.activeAttempt);
     const nextAnswers = buildRuntimeAnswers(data);
 
@@ -273,17 +273,19 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
       setRequestState("idle");
       setRequestMessage(null);
     }
-  });
+  }
+
+  const applyInitialData = useEffectEvent(applyPageData);
 
   useEffect(() => {
-    applyPageData(initialData, {
+    applyInitialData(initialData, {
       preservePending: false,
       resetRequest: true,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- useEffectEvent callback intentionally excluded; adding it replays stale initialData.
   }, [initialData]);
 
-  const refreshState = useEffectEvent(async (options?: ApplyPageDataOptions) => {
+  async function refreshState(options?: ApplyPageDataOptions) {
     setConnectionState("syncing");
     const response = await fetch(
       `/api/mathlete/competition/${pageData.competition.id}/state`,
@@ -303,7 +305,9 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
       preservePending: options?.preservePending ?? true,
     });
     setConnectionState("live");
-  });
+  }
+
+  const refreshStateFromEffect = useEffectEvent(refreshState);
 
   const closeInterval = useEffectEvent(async () => {
     if (!pageData.activeAttempt) {
@@ -322,11 +326,16 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
     });
   });
 
-  const flushAllSaves = useEffectEvent(async (options?: FlushSaveOptions) => {
+  async function flushAllSaves(options?: FlushSaveOptions) {
     const saves = Array.from(pendingSavesRef.current.keys());
     for (const problemId of saves) {
       await flushSave(problemId, options);
     }
+  }
+
+  const refreshExpiredAttempt = useEffectEvent(async () => {
+    await flushAllSaves();
+    await refreshState({ preservePending: false });
   });
 
   const flushAndCloseInterval = useEffectEvent(async () => {
@@ -436,12 +445,7 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
     }
 
     expiryHandledAttemptRef.current = activeAttemptId;
-    void (async () => {
-      await flushAllSaves();
-      await refreshState({
-        preservePending: false,
-      });
-    })();
+    void refreshExpiredAttempt();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- useEffectEvent callbacks read latest state without deps.
   }, [activeAttemptId, remainingSeconds]);
 
@@ -469,13 +473,13 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
     }
 
     const refresh = () => {
-      void refreshState();
+      void refreshStateFromEffect();
     };
 
     const visibilityHandler = () => {
       if (document.visibilityState === "visible") {
         setConnectionState("syncing");
-        void refreshState();
+        void refreshStateFromEffect();
       } else {
         void flushAndCloseInterval();
       }
@@ -484,11 +488,11 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
     const offlineHandler = () => setConnectionState("offline");
     const onlineHandler = () => {
       setConnectionState("syncing");
-      void refreshState();
+      void refreshStateFromEffect();
     };
 
     const pollIntervalId = window.setInterval(() => {
-      void refreshState();
+      void refreshStateFromEffect();
     }, useFinalMinutePolling ? 5000 : 10000);
     const pagehideHandler = () => {
       void flushAndCloseInterval();
@@ -586,7 +590,7 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
         (payload) => {
           const next = payload.new as Record<string, unknown>;
           if (typeof next.status === "string" && next.status !== "in_progress") {
-            void refreshState();
+            void refreshStateFromEffect();
           }
         },
       )

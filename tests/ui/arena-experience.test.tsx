@@ -340,7 +340,7 @@ describe("ArenaExperience", () => {
     });
   });
 
-  test("flushes pending autosave before opening review", async () => {
+  test.each(["review", "pagehide"] as const)("flushes pending autosave before %s", async (trigger) => {
     const runtimeData = buildPageData("arena_runtime");
     runtimeData.activeAttempt = {
       id: "attempt-1",
@@ -399,6 +399,21 @@ describe("ArenaExperience", () => {
     fireEvent.change(screen.getByRole("textbox", { name: "Your answer" }), {
       target: { value: "42" },
     });
+    if (trigger === "pagehide") {
+      fireEvent(window, new Event("pagehide"));
+      await waitFor(() => {
+        const requests = fetchMock.mock.calls;
+        const save = requests.findIndex(([input]) => String(input).endsWith("/answer"));
+        const close = requests.findIndex(([input]) => String(input).endsWith("/close"));
+        expect(save).toBeGreaterThanOrEqual(0);
+        expect(close).toBeGreaterThan(save);
+        expect(requests[save]?.[1]).toMatchObject({ keepalive: true });
+        expect(requests[close]?.[1]).toMatchObject({ keepalive: true });
+      });
+      expect(routerPushMock).not.toHaveBeenCalled();
+      return;
+    }
+
     fireEvent.click(screen.getByRole("button", { name: "Review & Submit" }));
 
     await waitFor(() => {

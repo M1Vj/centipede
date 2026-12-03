@@ -11,13 +11,6 @@ const eslintConfig = [
       "react-hooks/static-components": "warn",
     },
   },
-  {
-    // The upgraded Hooks rule also checks existing Effect Event call sites.
-    files: ["components/arena/arena-experience.tsx"],
-    rules: {
-      "react-hooks/rules-of-hooks": "warn",
-    },
-  },
 ];
 
 export default eslintConfig;
