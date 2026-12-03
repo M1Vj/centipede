@@ -370,18 +370,16 @@ describe("ArenaExperience", () => {
     };
     runtimeData.latestAttempt = runtimeData.activeAttempt;
 
+    const deferredSave = Promise.withResolvers<Response>();
+    const savedAnswer = () => new Response(
+      JSON.stringify({ machineCode: "ok", data: { lastSavedAt: "2026-04-22T12:05:00.000Z" } }),
+      { status: 200 },
+    );
+
     fetchMock.mockImplementation((input: RequestInfo | URL) => {
       const url = String(input);
       if (url.endsWith("/answer")) {
-        return Promise.resolve(
-          new Response(
-            JSON.stringify({
-              machineCode: "ok",
-              data: { lastSavedAt: "2026-04-22T12:05:00.000Z" },
-            }),
-            { status: 200 },
-          ),
-        );
+        return trigger === "pagehide" ? deferredSave.promise : Promise.resolve(savedAnswer());
       }
 
       return Promise.resolve(
@@ -401,14 +399,24 @@ describe("ArenaExperience", () => {
     });
     if (trigger === "pagehide") {
       fireEvent(window, new Event("pagehide"));
-      await waitFor(() => {
-        const requests = fetchMock.mock.calls;
-        const save = requests.findIndex(([input]) => String(input).endsWith("/answer"));
-        const close = requests.findIndex(([input]) => String(input).endsWith("/close"));
-        expect(save).toBeGreaterThanOrEqual(0);
-        expect(close).toBeGreaterThan(save);
-        expect(requests[save]?.[1]).toMatchObject({ keepalive: true });
-        expect(requests[close]?.[1]).toMatchObject({ keepalive: true });
+      const callsTo = (endpoint: string) => fetchMock.mock.calls.filter(
+        ([input]) => String(input).endsWith("/" + endpoint),
+      );
+      try {
+        await waitFor(() => expect(callsTo("answer")).toHaveLength(1));
+        expect(callsTo("close")).toHaveLength(0);
+        expect(callsTo("answer")[0]?.[1]).toMatchObject({ keepalive: true });
+        expect(JSON.parse(String(callsTo("answer")[0]?.[1]?.body))).toMatchObject({
+          attemptId: "attempt-1",
+          rawValue: "42",
+        });
+      } finally {
+        await act(async () => { deferredSave.resolve(savedAnswer()); });
+      }
+      await waitFor(() => expect(callsTo("close")).toHaveLength(1));
+      expect(callsTo("close")[0]?.[1]).toMatchObject({ keepalive: true });
+      expect(JSON.parse(String(callsTo("close")[0]?.[1]?.body))).toMatchObject({
+        attemptId: "attempt-1",
       });
       expect(routerPushMock).not.toHaveBeenCalled();
       return;
