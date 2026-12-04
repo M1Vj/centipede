@@ -434,6 +434,172 @@ describe("ArenaExperience", () => {
     expect(fetchMock.mock.calls.map(([input]) => String(input)).some((url) => url.endsWith("/submit"))).toBe(false);
   });
 
+  test("deduplicates close across back-to-back visibilitychange(hidden) and pagehide until save finishes", async () => {
+    const runtimeData = buildPageData("arena_runtime");
+    runtimeData.activeAttempt = {
+      id: "attempt-1",
+      competitionId: "competition-1",
+      registrationId: "registration-1",
+      attemptNo: 1,
+      status: "in_progress",
+      startedAt: "2026-04-22T12:00:00.000Z",
+      submittedAt: null,
+      totalTimeSeconds: 0,
+      remainingSeconds: 1800,
+      effectiveAttemptDeadlineAt: "2026-04-22T12:30:00.000Z",
+      attemptBaseDeadlineAt: "2026-04-22T12:30:00.000Z",
+      scheduledCompetitionEndCapAt: "2026-04-22T13:00:00.000Z",
+      answers: [
+        {
+          id: "answer-1",
+          attemptId: "attempt-1",
+          competitionProblemId: "cp-1",
+          answerLatex: "",
+          answerTextNormalized: "",
+          statusFlag: "blank",
+          lastSavedAt: "",
+          clientUpdatedAt: "",
+        },
+      ],
+    };
+    runtimeData.latestAttempt = runtimeData.activeAttempt;
+
+    const deferredSave = Promise.withResolvers<Response>();
+    const savedAnswer = () =>
+      new Response(
+        JSON.stringify({ machineCode: "ok", data: { lastSavedAt: "2026-04-22T12:05:00.000Z" } }),
+        { status: 200 },
+      );
+
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/answer")) {
+        return deferredSave.promise;
+      }
+
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            data: runtimeData,
+          }),
+          { status: 200 },
+        ),
+      );
+    });
+
+    const visibilitySpy = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    try {
+      render(<ArenaExperience initialData={runtimeData} />);
+
+      fireEvent.change(screen.getByRole("textbox", { name: "Your answer" }), {
+        target: { value: "42" },
+      });
+
+      fireEvent(document, new Event("visibilitychange"));
+      fireEvent(window, new Event("pagehide"));
+
+      const callsTo = (endpoint: string) =>
+        fetchMock.mock.calls.filter(([input]) => String(input).endsWith("/" + endpoint));
+
+      try {
+        await waitFor(() => expect(callsTo("answer")).toHaveLength(1));
+        expect(callsTo("close")).toHaveLength(0);
+      } finally {
+        await act(async () => {
+          deferredSave.resolve(savedAnswer());
+        });
+      }
+
+      await waitFor(() => expect(callsTo("close")).toHaveLength(1));
+      expect(callsTo("close")[0]?.[1]).toMatchObject({ keepalive: true });
+      expect(JSON.parse(String(callsTo("close")[0]?.[1]?.body))).toMatchObject({
+        attemptId: "attempt-1",
+      });
+    } finally {
+      visibilitySpy.mockRestore();
+    }
+  });
+
+  test("still closes interval with keepalive when answer save rejects on pagehide", async () => {
+    const runtimeData = buildPageData("arena_runtime");
+    runtimeData.activeAttempt = {
+      id: "attempt-1",
+      competitionId: "competition-1",
+      registrationId: "registration-1",
+      attemptNo: 1,
+      status: "in_progress",
+      startedAt: "2026-04-22T12:00:00.000Z",
+      submittedAt: null,
+      totalTimeSeconds: 0,
+      remainingSeconds: 1800,
+      effectiveAttemptDeadlineAt: "2026-04-22T12:30:00.000Z",
+      attemptBaseDeadlineAt: "2026-04-22T12:30:00.000Z",
+      scheduledCompetitionEndCapAt: "2026-04-22T13:00:00.000Z",
+      answers: [
+        {
+          id: "answer-1",
+          attemptId: "attempt-1",
+          competitionProblemId: "cp-1",
+          answerLatex: "",
+          answerTextNormalized: "",
+          statusFlag: "blank",
+          lastSavedAt: "",
+          clientUpdatedAt: "",
+        },
+      ],
+    };
+    runtimeData.latestAttempt = runtimeData.activeAttempt;
+
+    const unhandledRejections: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandledRejection);
+
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/answer")) {
+        return Promise.reject(new TypeError("Failed to fetch"));
+      }
+
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            data: runtimeData,
+          }),
+          { status: 200 },
+        ),
+      );
+    });
+
+    try {
+      render(<ArenaExperience initialData={runtimeData} />);
+
+      fireEvent.change(screen.getByRole("textbox", { name: "Your answer" }), {
+        target: { value: "42" },
+      });
+
+      fireEvent(window, new Event("pagehide"));
+
+      const callsTo = (endpoint: string) =>
+        fetchMock.mock.calls.filter(([input]) => String(input).endsWith("/" + endpoint));
+
+      await waitFor(() => expect(callsTo("close")).toHaveLength(1));
+      expect(callsTo("answer")).toHaveLength(1);
+      expect(callsTo("close")[0]?.[1]).toMatchObject({ keepalive: true });
+      expect(JSON.parse(String(callsTo("close")[0]?.[1]?.body))).toMatchObject({
+        attemptId: "attempt-1",
+      });
+
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(unhandledRejections).toHaveLength(0);
+    } finally {
+      process.off("unhandledRejection", onUnhandledRejection);
+    }
+  });
+
   test("locks and auto-submits when the competition ends during an active attempt", async () => {
     const runtimeData = buildPageData("arena_runtime");
     runtimeData.activeAttempt = {

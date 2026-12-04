@@ -184,6 +184,8 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
     stability: false,
   });
   const pendingSavesRef = useRef<Map<string, PendingSave>>(new Map());
+  const inFlightSavesRef = useRef<Set<Promise<void>>>(new Set());
+  const closingIntervalRef = useRef<Promise<void> | null>(null);
   const answersRef = useRef<Map<string, RuntimeAnswer>>(new Map());
   const [answersState, setAnswersState] = useState<Map<string, RuntimeAnswer>>(new Map());
   const [remainingSeconds, setRemainingSeconds] = useState(
@@ -282,29 +284,32 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
       preservePending: false,
       resetRequest: true,
     });
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- useEffectEvent callback intentionally excluded; adding it replays stale initialData.
   }, [initialData]);
 
   async function refreshState(options?: ApplyPageDataOptions) {
     setConnectionState("syncing");
-    const response = await fetch(
-      `/api/mathlete/competition/${pageData.competition.id}/state`,
-      {
-        method: "GET",
-        cache: "no-store",
-      },
-    );
+    try {
+      const response = await fetch(
+        `/api/mathlete/competition/${pageData.competition.id}/state`,
+        {
+          method: "GET",
+          cache: "no-store",
+        },
+      );
 
-    if (!response.ok) {
+      if (!response.ok) {
+        setConnectionState("offline");
+        return;
+      }
+
+      const payload = await readJson<{ data: ArenaPageData }>(response);
+      applyPageData(payload.data, {
+        preservePending: options?.preservePending ?? true,
+      });
+      setConnectionState("live");
+    } catch {
       setConnectionState("offline");
-      return;
     }
-
-    const payload = await readJson<{ data: ArenaPageData }>(response);
-    applyPageData(payload.data, {
-      preservePending: options?.preservePending ?? true,
-    });
-    setConnectionState("live");
   }
 
   const refreshStateFromEffect = useEffectEvent(refreshState);
@@ -329,20 +334,53 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
   async function flushAllSaves(options?: FlushSaveOptions) {
     const saves = Array.from(pendingSavesRef.current.keys());
     for (const problemId of saves) {
-      await flushSave(problemId, options);
+      try {
+        await flushSave(problemId, options);
+      } catch {
+        // Keep flushing remaining pending answers even if one save fails.
+      }
+    }
+
+    if (inFlightSavesRef.current.size > 0) {
+      await Promise.allSettled(Array.from(inFlightSavesRef.current));
     }
   }
 
   const refreshExpiredAttempt = useEffectEvent(async () => {
-    await flushAllSaves();
-    await refreshState({ preservePending: false });
+    try {
+      await flushAllSaves();
+    } finally {
+      await refreshState({ preservePending: false });
+    }
   });
 
   const flushAndCloseInterval = useEffectEvent(async () => {
-    await flushAllSaves({
-      keepalive: true,
-    });
-    await closeInterval();
+    if (closingIntervalRef.current) {
+      return closingIntervalRef.current;
+    }
+
+    const closePromise = (async () => {
+      try {
+        await flushAllSaves({
+          keepalive: true,
+        });
+      } finally {
+        try {
+          await closeInterval();
+        } catch {
+          // Ignore unload/offline close errors.
+        }
+      }
+    })();
+
+    closingIntervalRef.current = closePromise;
+    try {
+      await closePromise;
+    } finally {
+      if (closingIntervalRef.current === closePromise) {
+        closingIntervalRef.current = null;
+      }
+    }
   });
 
   const finalizeEndedCompetition = useEffectEvent(async () => {
@@ -446,7 +484,6 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
 
     expiryHandledAttemptRef.current = activeAttemptId;
     void refreshExpiredAttempt();
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- useEffectEvent callbacks read latest state without deps.
   }, [activeAttemptId, remainingSeconds]);
 
   useEffect(() => {
@@ -464,7 +501,6 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
 
     competitionEndHandledAttemptRef.current = activeAttemptId;
     void finalizeEndedCompetition();
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- useEffectEvent callback reads latest state without restarting finalization.
   }, [activeAttemptId, competitionHasEnded]);
 
   useEffect(() => {
@@ -512,7 +548,6 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
       window.removeEventListener("pagehide", pagehideHandler);
       document.removeEventListener("visibilitychange", visibilityHandler);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- useEffectEvent callbacks excluded so interval does not reset every render.
   }, [activeAttemptId, useFinalMinutePolling]);
 
   useEffect(() => {
@@ -600,7 +635,6 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
       void client.removeChannel(answerChannel);
       void client.removeChannel(attemptChannel);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- useEffectEvent callback excluded; channel lifetime follows attempt id only.
   }, [activeAttemptId, pageData.competition.format]);
 
   async function startOrResumeAttempt() {
@@ -707,56 +741,67 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
       return;
     }
 
-    const response = await fetch(`/api/mathlete/competition/${pageData.competition.id}/answer`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({
-        attemptId: pageData.activeAttempt.id,
-        competitionProblemId: problemId,
-        problemType: problem.type,
-        rawValue: pending.value,
-        statusFlag: pending.statusFlag,
-        clientUpdatedAt: pending.clientUpdatedAt,
-      } satisfies Omit<SaveArenaAnswerInput, "actorUserId">),
-      keepalive: options?.keepalive,
-    });
-
-    const payload = await readJson<{
-      code?: string;
-      message?: string;
-      machineCode?: string;
-      data?: { lastSavedAt?: string | null };
-    }>(response);
-
-    if (!response.ok || payload.machineCode === "answer_write_conflict") {
-      await refreshState({
-        preservePending: false,
+    const attemptId = pageData.activeAttempt.id;
+    const competitionId = pageData.competition.id;
+    const savePromise = (async () => {
+      const response = await fetch(`/api/mathlete/competition/${competitionId}/answer`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          attemptId,
+          competitionProblemId: problemId,
+          problemType: problem.type,
+          rawValue: pending.value,
+          statusFlag: pending.statusFlag,
+          clientUpdatedAt: pending.clientUpdatedAt,
+        } satisfies Omit<SaveArenaAnswerInput, "actorUserId">),
+        keepalive: options?.keepalive,
       });
-      return;
-    }
 
-    const nextAnswers = new Map(answersRef.current);
-    const existing = nextAnswers.get(problemId);
-    if (existing) {
-      nextAnswers.set(problemId, {
-        ...existing,
-        answerLatex:
-          problem.type === "numeric" || problem.type === "identification"
-            ? pending.value
-            : existing.answerLatex,
-        answerTextNormalized:
-          problem.type === "numeric" || problem.type === "identification"
-            ? existing.answerTextNormalized
-            : pending.value,
-        statusFlag: pending.statusFlag,
-        lastSavedAt: payload.data?.lastSavedAt ?? existing.lastSavedAt,
-        clientUpdatedAt: pending.clientUpdatedAt,
-        localValue: pending.value,
-      });
-      answersRef.current = nextAnswers;
-      setAnswersState(new Map(nextAnswers));
+      const payload = await readJson<{
+        code?: string;
+        message?: string;
+        machineCode?: string;
+        data?: { lastSavedAt?: string | null };
+      }>(response);
+
+      if (!response.ok || payload.machineCode === "answer_write_conflict") {
+        await refreshState({
+          preservePending: false,
+        });
+        return;
+      }
+
+      const nextAnswers = new Map(answersRef.current);
+      const existing = nextAnswers.get(problemId);
+      if (existing) {
+        nextAnswers.set(problemId, {
+          ...existing,
+          answerLatex:
+            problem.type === "numeric" || problem.type === "identification"
+              ? pending.value
+              : existing.answerLatex,
+          answerTextNormalized:
+            problem.type === "numeric" || problem.type === "identification"
+              ? existing.answerTextNormalized
+              : pending.value,
+          statusFlag: pending.statusFlag,
+          lastSavedAt: payload.data?.lastSavedAt ?? existing.lastSavedAt,
+          clientUpdatedAt: pending.clientUpdatedAt,
+          localValue: pending.value,
+        });
+        answersRef.current = nextAnswers;
+        setAnswersState(new Map(nextAnswers));
+      }
+    })();
+
+    inFlightSavesRef.current.add(savePromise);
+    try {
+      await savePromise;
+    } finally {
+      inFlightSavesRef.current.delete(savePromise);
     }
   }
 
@@ -768,7 +813,7 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
 
     const clientUpdatedAt = new Date().toISOString();
     const timeoutId = window.setTimeout(() => {
-      void flushSave(problem.competitionProblemId);
+      void flushSave(problem.competitionProblemId).catch(() => undefined);
     }, 600);
 
     pendingSavesRef.current.set(problem.competitionProblemId, {
