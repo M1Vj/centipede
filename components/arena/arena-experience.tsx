@@ -285,6 +285,7 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
   const [timerAnnouncement, setTimerAnnouncement] = useState("");
   const expiryHandledAttemptRef = useRef<string | null>(null);
   const competitionEndHandledAttemptRef = useRef<string | null>(null);
+  const competitionEndInFlightAttemptRef = useRef<string | null>(null);
   const [competitionEndFinalization, setCompetitionEndFinalization] = useState<
     "idle" | "submitting" | "submitted" | "error"
   >("idle");
@@ -409,6 +410,7 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
 
     if (!sameActiveAttempt) {
       competitionEndHandledAttemptRef.current = null;
+      competitionEndInFlightAttemptRef.current = null;
       setCompetitionEndFinalization("idle");
     }
 
@@ -1069,13 +1071,20 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
     }
   });
 
-  const finalizeEndedCompetition = useEffectEvent(async () => {
+  async function runCompetitionEndFinalization() {
     const attemptId = pageData.activeAttempt?.id;
     const competitionId = pageData.competition.id;
     if (!attemptId) {
       return;
     }
+    if (
+      competitionEndInFlightAttemptRef.current === attemptId ||
+      competitionEndFinalization === "submitted"
+    ) {
+      return;
+    }
 
+    competitionEndInFlightAttemptRef.current = attemptId;
     setCompetitionEndFinalization("submitting");
     setRequestState("pending");
     setRequestMessage(null);
@@ -1128,8 +1137,14 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
       setCompetitionEndFinalization("error");
       setRequestState("error");
       setRequestMessage("Competition ended, but automatic submission failed. Check connection and try again.");
+    } finally {
+      if (competitionEndInFlightAttemptRef.current === attemptId) {
+        competitionEndInFlightAttemptRef.current = null;
+      }
     }
-  });
+  }
+
+  const finalizeEndedCompetition = useEffectEvent(runCompetitionEndFinalization);
 
   const activeAttemptId = pageData.activeAttempt?.id ?? null;
   const competitionHasEnded =
@@ -1572,6 +1587,13 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
     if (answerConflictsRef.current.size === 0) {
       setRequestState("idle");
       setRequestMessage(null);
+      if (
+        competitionHasEnded &&
+        competitionEndFinalization === "error" &&
+        activeAttemptIdRef.current === attemptId
+      ) {
+        void runCompetitionEndFinalization();
+      }
     }
   }
 
@@ -1605,6 +1627,13 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
     if (answerConflictsRef.current.size === 0) {
       setRequestState("idle");
       setRequestMessage(null);
+      if (
+        competitionHasEnded &&
+        competitionEndFinalization === "error" &&
+        activeAttemptIdRef.current === attemptId
+      ) {
+        void runCompetitionEndFinalization();
+      }
     }
   }
 

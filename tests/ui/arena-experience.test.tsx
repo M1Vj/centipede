@@ -2101,6 +2101,30 @@ describe("ArenaExperience", () => {
     expect(calledUrls.some((url) => url.endsWith("/submit"))).toBe(false);
     expect(routerPushMock).not.toHaveBeenCalled();
     expect(screen.getByRole("textbox", { name: "Your answer" })).toHaveValue("42");
+
+    // Post-deadline recovery: editing stays locked ("Save my answer" disabled), while choosing
+    // "Use server answer" adopts the already-saved server answer and re-arms finalization ONCE.
+    expect(screen.getByRole("button", { name: "Save my answer" })).toBeDisabled();
+    const answerCallsBeforeResolve = fetchMock.mock.calls.filter(([input]) =>
+      String(input).endsWith("/answer"),
+    ).length;
+
+    fireEvent.click(screen.getByRole("button", { name: "Use server answer" }));
+
+    await waitFor(() => {
+      expect(routerPushMock).toHaveBeenCalledWith(
+        "/mathlete/competition/competition-1/review?attemptId=attempt-1",
+      );
+    });
+    const submitCalls = fetchMock.mock.calls.filter(([input]) =>
+      String(input).endsWith("/submit"),
+    );
+    const answerCallsAfterResolve = fetchMock.mock.calls.filter(([input]) =>
+      String(input).endsWith("/answer"),
+    ).length;
+    expect(submitCalls).toHaveLength(1);
+    expect(answerCallsAfterResolve).toBe(answerCallsBeforeResolve);
+    expect(screen.getByRole("textbox", { name: "Your answer" })).toHaveValue("100");
   });
 
   test("reconciles 409 answer_write_conflict on competition end and completes automatic submission", async () => {
