@@ -1954,4 +1954,331 @@ describe("ArenaExperience", () => {
     }
     expect(screen.getByRole("button", { name: "Start competition" })).toBeEnabled();
   });
+
+  test("preserves committed local save against an earlier in-flight /state snapshot even when initial blank answer had empty attemptId", async () => {
+    vi.useFakeTimers();
+    const runtimeData = buildPageData("arena_runtime");
+    runtimeData.activeAttempt = {
+      id: "attempt-1",
+      competitionId: "competition-1",
+      registrationId: "registration-1",
+      attemptNo: 1,
+      status: "in_progress",
+      startedAt: "2026-04-22T12:00:00.000Z",
+      submittedAt: null,
+      totalTimeSeconds: 0,
+      remainingSeconds: 1800,
+      effectiveAttemptDeadlineAt: "2026-04-22T12:30:00.000Z",
+      attemptBaseDeadlineAt: "2026-04-22T12:30:00.000Z",
+      scheduledCompetitionEndCapAt: "2026-04-22T13:00:00.000Z",
+      answers: [
+        {
+          id: "blank-cp-1",
+          attemptId: "",
+          competitionProblemId: "cp-1",
+          answerLatex: "",
+          answerTextNormalized: "",
+          statusFlag: "blank",
+          lastSavedAt: "",
+          clientUpdatedAt: "",
+        },
+      ],
+    };
+    runtimeData.latestAttempt = runtimeData.activeAttempt;
+
+    const deferredStalePoll = Promise.withResolvers<Response>();
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/state")) {
+        return deferredStalePoll.promise;
+      }
+      if (url.endsWith("/answer")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ machineCode: "ok", data: { lastSavedAt: "2026-04-22T12:05:00.000Z" } }),
+            { status: 200 },
+          ),
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({ data: runtimeData }), { status: 200 }));
+    });
+
+    render(<ArenaExperience initialData={runtimeData} />);
+
+    try {
+      // Trigger an in-flight /state poll capturing blank server state before the edit commits.
+      window.dispatchEvent(new Event("focus"));
+      expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith("/state"))).toBe(true);
+
+      fireEvent.change(screen.getByRole("textbox", { name: "Your answer" }), {
+        target: { value: "42" },
+      });
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(600);
+      });
+      expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith("/answer"))).toBe(true);
+      expect(screen.getByRole("textbox", { name: "Your answer" })).toHaveValue("42");
+    } finally {
+      await act(async () => {
+        deferredStalePoll.resolve(
+          new Response(JSON.stringify({ data: runtimeData }), { status: 200 }),
+        );
+        await Promise.resolve();
+      });
+    }
+
+    // Resolving the earlier blank /state poll must not overwrite the committed "42".
+    expect(screen.getByRole("textbox", { name: "Your answer" })).toHaveValue("42");
+  });
+
+  test("re-reconciles server truth when a concurrent /state poll outpaces a 409 answer_write_conflict refresh", async () => {
+    const runtimeData = buildPageData("arena_runtime");
+    runtimeData.problems.push({
+      competitionProblemId: "cp-2",
+      competitionId: "competition-1",
+      problemId: "problem-2",
+      orderIndex: 2,
+      points: 5,
+      type: "numeric",
+      contentLatex: "3+3",
+      explanationLatex: "",
+      options: [],
+      imagePath: null,
+      tags: [],
+      difficulty: "easy",
+    });
+    runtimeData.activeAttempt = {
+      id: "attempt-1",
+      competitionId: "competition-1",
+      registrationId: "registration-1",
+      attemptNo: 1,
+      status: "in_progress",
+      startedAt: "2026-04-22T12:00:00.000Z",
+      submittedAt: null,
+      totalTimeSeconds: 0,
+      remainingSeconds: 1800,
+      effectiveAttemptDeadlineAt: "2026-04-22T12:30:00.000Z",
+      attemptBaseDeadlineAt: "2026-04-22T12:30:00.000Z",
+      scheduledCompetitionEndCapAt: "2026-04-22T13:00:00.000Z",
+      answers: [
+        {
+          id: "answer-1",
+          attemptId: "attempt-1",
+          competitionProblemId: "cp-1",
+          answerLatex: "",
+          answerTextNormalized: "",
+          statusFlag: "blank",
+          lastSavedAt: "",
+          clientUpdatedAt: "",
+        },
+        {
+          id: "answer-2",
+          attemptId: "attempt-1",
+          competitionProblemId: "cp-2",
+          answerLatex: "",
+          answerTextNormalized: "",
+          statusFlag: "blank",
+          lastSavedAt: "",
+          clientUpdatedAt: "",
+        },
+      ],
+    };
+    runtimeData.latestAttempt = runtimeData.activeAttempt;
+
+    const serverTruthData = structuredClone(runtimeData);
+    serverTruthData.activeAttempt!.answers[0] = {
+      id: "answer-1",
+      attemptId: "attempt-1",
+      competitionProblemId: "cp-1",
+      answerLatex: "100",
+      answerTextNormalized: "100",
+      statusFlag: "filled",
+      lastSavedAt: "2026-04-22T12:05:00.000Z",
+      clientUpdatedAt: "2026-04-22T12:05:00.000Z",
+    };
+
+    const deferredConflictRefresh = Promise.withResolvers<Response>();
+    let stateCalls = 0;
+
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/answer")) {
+        const body = JSON.parse(String(init?.body)) as { competitionProblemId: string };
+        if (body.competitionProblemId === "cp-1") {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                code: "save_failed",
+                message: "Answer save failed.",
+                machineCode: "answer_write_conflict",
+                data: { lastSavedAt: "2026-04-22T12:05:00.000Z" },
+              }),
+              { status: 409 },
+            ),
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ machineCode: "ok", data: { lastSavedAt: "2026-04-22T12:06:00.000Z" } }),
+            { status: 200 },
+          ),
+        );
+      }
+
+      stateCalls += 1;
+      if (stateCalls === 1) {
+        // Hold the conflict-triggered refresh open while a concurrent poll outpaces it.
+        return deferredConflictRefresh.promise;
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ data: serverTruthData }), { status: 200 }),
+      );
+    });
+
+    render(<ArenaExperience initialData={runtimeData} />);
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Your answer" }), {
+      target: { value: "42" },
+    });
+    // Switching to Q2 triggers cp-1 save -> 409 -> state call #1 (held open).
+    fireEvent.click(screen.getByRole("button", { name: "Q2 Blank" }));
+
+    try {
+      await waitFor(() => expect(stateCalls).toBe(1));
+
+      // Queue dirty answer on Q2 while conflict refresh #1 is in flight.
+      fireEvent.change(screen.getByRole("textbox", { name: "Your answer" }), {
+        target: { value: "99" },
+      });
+
+      // Trigger concurrent focus poll (state call #2) which resolves FIRST.
+      window.dispatchEvent(new Event("focus"));
+      await waitFor(() => expect(stateCalls).toBe(2));
+    } finally {
+      // Now resolve outpaced state call #1; it must trigger follow-up reconciliation (state call #3).
+      await act(async () => {
+        deferredConflictRefresh.resolve(
+          new Response(JSON.stringify({ data: serverTruthData }), { status: 200 }),
+        );
+      });
+    }
+
+    await waitFor(() => expect(stateCalls).toBe(3));
+    // Sibling dirty answer Q2 is preserved.
+    expect(screen.getByRole("textbox", { name: "Your answer" })).toHaveValue("99");
+
+    // Switching back to Q1 must show server truth "100", not rejected "42".
+    fireEvent.click(screen.getByRole("button", { name: "Q1 Filled" }));
+    expect(screen.getByRole("textbox", { name: "Your answer" })).toHaveValue("100");
+  });
+
+  test("does not revert a newer committed edit when an older 409 conflict refresh resolves later", async () => {
+    vi.useFakeTimers();
+    const runtimeData = buildPageData("arena_runtime");
+    runtimeData.activeAttempt = {
+      id: "attempt-1",
+      competitionId: "competition-1",
+      registrationId: "registration-1",
+      attemptNo: 1,
+      status: "in_progress",
+      startedAt: "2026-04-22T12:00:00.000Z",
+      submittedAt: null,
+      totalTimeSeconds: 0,
+      remainingSeconds: 1800,
+      effectiveAttemptDeadlineAt: "2026-04-22T12:30:00.000Z",
+      attemptBaseDeadlineAt: "2026-04-22T12:30:00.000Z",
+      scheduledCompetitionEndCapAt: "2026-04-22T13:00:00.000Z",
+      answers: [
+        {
+          id: "answer-1",
+          attemptId: "attempt-1",
+          competitionProblemId: "cp-1",
+          answerLatex: "",
+          answerTextNormalized: "",
+          statusFlag: "blank",
+          lastSavedAt: "",
+          clientUpdatedAt: "",
+        },
+      ],
+    };
+    runtimeData.latestAttempt = runtimeData.activeAttempt;
+
+    const olderServerSnapshot = structuredClone(runtimeData);
+    olderServerSnapshot.activeAttempt!.answers[0] = {
+      id: "answer-1",
+      attemptId: "attempt-1",
+      competitionProblemId: "cp-1",
+      answerLatex: "100",
+      answerTextNormalized: "100",
+      statusFlag: "filled",
+      lastSavedAt: "2026-04-22T12:05:00.000Z",
+      clientUpdatedAt: "2026-04-22T12:05:00.000Z",
+    };
+
+    const deferredConflictRefresh = Promise.withResolvers<Response>();
+    let answerCalls = 0;
+
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/answer")) {
+        answerCalls += 1;
+        if (answerCalls === 1) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                code: "save_failed",
+                message: "Answer save failed.",
+                machineCode: "answer_write_conflict",
+                data: { lastSavedAt: "2026-04-22T12:05:00.000Z" },
+              }),
+              { status: 409 },
+            ),
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ machineCode: "ok", data: { lastSavedAt: "2026-04-22T12:06:00.000Z" } }),
+            { status: 200 },
+          ),
+        );
+      }
+
+      return deferredConflictRefresh.promise;
+    });
+
+    render(<ArenaExperience initialData={runtimeData} />);
+
+    try {
+      // Edit #1 -> 409 -> starts conflict refresh (held open with older server snapshot "100").
+      fireEvent.change(screen.getByRole("textbox", { name: "Your answer" }), {
+        target: { value: "42" },
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(600);
+      });
+      expect(answerCalls).toBe(1);
+      expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith("/state"))).toBe(true);
+
+      // Edit #2 ("999") commits while the older conflict refresh is still in flight.
+      fireEvent.change(screen.getByRole("textbox", { name: "Your answer" }), {
+        target: { value: "999" },
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(600);
+      });
+      expect(answerCalls).toBe(2);
+      expect(screen.getByRole("textbox", { name: "Your answer" })).toHaveValue("999");
+    } finally {
+      await act(async () => {
+        deferredConflictRefresh.resolve(
+          new Response(JSON.stringify({ data: olderServerSnapshot }), { status: 200 }),
+        );
+        await Promise.resolve();
+      });
+    }
+
+    // Older conflict refresh must NOT revert already-committed newer edit "999" back to "100".
+    expect(screen.getByRole("textbox", { name: "Your answer" })).toHaveValue("999");
+  });
 });

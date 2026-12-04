@@ -65,6 +65,7 @@ type ApplyPageDataOptions = {
   preservePending?: boolean;
   resetRequest?: boolean;
   fromRefresh?: boolean;
+  reconcileRetry?: boolean;
   reconcilePending?: {
     attemptId: string;
     problemId: string;
@@ -222,6 +223,7 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
     stability: false,
   });
   const activeAttemptIdRef = useRef<string | null>(initialData.activeAttempt?.id ?? null);
+  const isUnmountedRef = useRef(false);
   const answerRevisionRef = useRef<Map<string, number>>(new Map());
   const lastClientUpdatedAtMsRef = useRef<Map<string, number>>(new Map());
   const refreshSeqRef = useRef(0);
@@ -282,7 +284,7 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
       );
       nextAnswers.set(problem.competitionProblemId, {
         id: answer?.id ?? `blank-${problem.competitionProblemId}`,
-        attemptId: answer?.attemptId ?? data.activeAttempt?.id ?? "",
+        attemptId: answer?.attemptId || data.activeAttempt?.id || "",
         competitionProblemId: problem.competitionProblemId,
         answerLatex: answer?.answerLatex ?? "",
         answerTextNormalized: answer?.answerTextNormalized ?? "",
@@ -324,7 +326,15 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
       const reconcilePending = options.reconcilePending;
       // Preserve any already-committed local save that is strictly newer than this snapshot.
       for (const [problemId, snapshotAnswer] of nextAnswers.entries()) {
-        if (reconcilePending && problemId === reconcilePending.problemId) {
+        const isReconcilingCurrentRevision = Boolean(
+          reconcilePending &&
+            nextAttemptId &&
+            problemId === reconcilePending.problemId &&
+            nextAttemptId === reconcilePending.attemptId &&
+            answerRevisionRef.current.get(getAnswerRevisionKey(nextAttemptId, problemId)) ===
+              reconcilePending.revision,
+        );
+        if (isReconcilingCurrentRevision) {
           continue;
         }
         const previousAnswer = answersRef.current.get(problemId);
@@ -407,8 +417,10 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
   }, [initialData]);
 
   useEffect(() => {
+    isUnmountedRef.current = false;
     const pendingSaves = pendingSavesRef.current;
     return () => {
+      isUnmountedRef.current = true;
       for (const pending of pendingSaves.values()) {
         if (pending.timeoutId !== null) {
           window.clearTimeout(pending.timeoutId);
@@ -419,6 +431,10 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
   }, []);
 
   async function refreshState(options?: ApplyPageDataOptions): Promise<boolean> {
+    if (isUnmountedRef.current) {
+      return false;
+    }
+
     const requestSeq = ++refreshSeqRef.current;
     setConnectionState("syncing");
     try {
@@ -430,6 +446,10 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
         },
       );
 
+      if (isUnmountedRef.current) {
+        return false;
+      }
+
       if (!response.ok) {
         if (requestSeq >= lastAppliedRefreshSeqRef.current) {
           setConnectionState("offline");
@@ -438,19 +458,28 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
       }
 
       const payload = await readJson<{ data: ArenaPageData }>(response);
+      if (isUnmountedRef.current) {
+        return false;
+      }
+
       if (requestSeq < lastAppliedRefreshSeqRef.current) {
         if (options?.reconcilePending) {
           const { attemptId, problemId, revision } = options.reconcilePending;
           const currentPending = pendingSavesRef.current.get(problemId);
-          if (
+          const stillNeedsReconcile = Boolean(
             currentPending &&
-            currentPending.attemptId === attemptId &&
-            currentPending.revision === revision
-          ) {
-            if (currentPending.timeoutId !== null) {
-              window.clearTimeout(currentPending.timeoutId);
+              currentPending.attemptId === attemptId &&
+              currentPending.revision === revision,
+          );
+          if (stillNeedsReconcile) {
+            if (!options.reconcileRetry) {
+              return refreshState({
+                preservePending: true,
+                reconcilePending: options.reconcilePending,
+                reconcileRetry: true,
+              });
             }
-            pendingSavesRef.current.delete(problemId);
+            return false;
           }
         }
         return true;
@@ -466,7 +495,7 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
       setConnectionState("live");
       return true;
     } catch {
-      if (requestSeq >= lastAppliedRefreshSeqRef.current) {
+      if (!isUnmountedRef.current && requestSeq >= lastAppliedRefreshSeqRef.current) {
         setConnectionState("offline");
       }
       return false;
@@ -580,7 +609,9 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
     try {
       await flushAllSavesBestEffort({ attemptId });
     } finally {
-      await refreshState({ preservePending: false });
+      if (!isUnmountedRef.current && (!attemptId || activeAttemptIdRef.current === attemptId)) {
+        await refreshState({ preservePending: false });
+      }
     }
   });
 
@@ -1119,7 +1150,7 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
             return { ok: true, stale: true };
           }
 
-          if (isSameAttempt && !options?.keepalive) {
+          if (isSameAttempt && !options?.keepalive && !isUnmountedRef.current) {
             await refreshState({
               preservePending: true,
             });
@@ -1158,6 +1189,7 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
         if (existing) {
           nextAnswers.set(problemId, {
             ...existing,
+            attemptId,
             answerLatex:
               problemType === "numeric" || problemType === "identification"
                 ? value
@@ -1252,7 +1284,7 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
     const nextAnswers = new Map(answersRef.current);
     nextAnswers.set(problem.competitionProblemId, {
       id: existing?.id ?? `blank-${problem.competitionProblemId}`,
-      attemptId: existing?.attemptId ?? attemptId,
+      attemptId: existing?.attemptId || attemptId,
       competitionProblemId: problem.competitionProblemId,
       answerLatex: problem.type === "numeric" || problem.type === "identification" ? value : "",
       answerTextNormalized:
