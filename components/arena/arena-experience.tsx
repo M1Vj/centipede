@@ -61,6 +61,12 @@ type RuntimeAnswer = ArenaAttemptAnswer & {
   localValue: string;
 };
 
+type AnswerConflict = {
+  attemptId: string;
+  problemId: string;
+  serverAnswer: RuntimeAnswer;
+};
+
 type ApplyPageDataOptions = {
   preservePending?: boolean;
   resetRequest?: boolean;
@@ -124,6 +130,24 @@ function formatStatusLabel(status: AnswerStatusFlag) {
     default:
       return "Blank";
   }
+}
+
+function formatConflictAnswerPreview(problem: ArenaProblem, answer: RuntimeAnswer | undefined) {
+  if (!answer) {
+    return "Blank";
+  }
+  const raw = answer.localValue.trim();
+  if (!raw) {
+    return formatStatusLabel(answer.statusFlag);
+  }
+  if (problem.type === "mcq" || problem.type === "tf") {
+    const optionIndex = problem.options.findIndex((option) => option.id === raw);
+    if (optionIndex >= 0) {
+      const option = problem.options[optionIndex];
+      return `Option ${formatOptionMarker(optionIndex)} (${option.label})`;
+    }
+  }
+  return `${raw} (${formatStatusLabel(answer.statusFlag)})`;
 }
 
 function getBadgeStatusClassName(status: AnswerStatusFlag) {
@@ -209,6 +233,21 @@ function getFinalSubmissionPath(competitionId: string, attemptId: string) {
   return `/mathlete/competition/${competitionId}/review?attemptId=${attemptId}`;
 }
 
+function computeNextMonotonicClientUpdatedAt(
+  lastClientUpdatedAtMs: Map<string, number>,
+  attemptId: string,
+  problemId: string,
+  existingClientUpdatedAt?: string,
+) {
+  const key = getAnswerRevisionKey(attemptId, problemId);
+  const lastLocalMs = lastClientUpdatedAtMs.get(key) ?? 0;
+  const existingMs = existingClientUpdatedAt ? Date.parse(existingClientUpdatedAt) : Number.NaN;
+  const floorMs = Number.isNaN(existingMs) ? lastLocalMs : Math.max(lastLocalMs, existingMs);
+  const nextMs = Math.max(Date.now(), floorMs + 1);
+  lastClientUpdatedAtMs.set(key, nextMs);
+  return new Date(nextMs).toISOString();
+}
+
 export function ArenaExperience({ initialData }: ArenaExperienceProps) {
   const [pageData, setPageData] = useState(initialData);
   const [selectedProblemId, setSelectedProblemId] = useState(
@@ -235,6 +274,10 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
   const closingIntervalRef = useRef<Map<string, Promise<void>>>(new Map());
   const answersRef = useRef<Map<string, RuntimeAnswer>>(new Map());
   const [answersState, setAnswersState] = useState<Map<string, RuntimeAnswer>>(new Map());
+  const answerConflictsRef = useRef<Map<string, AnswerConflict>>(new Map());
+  const [answerConflictsState, setAnswerConflictsState] = useState<Map<string, AnswerConflict>>(
+    () => new Map(),
+  );
   const [remainingSeconds, setRemainingSeconds] = useState(
     initialData.activeAttempt?.remainingSeconds ?? 0,
   );
@@ -256,6 +299,47 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
     pendingSavesRef.current.clear();
   }
 
+  function clearAnswerConflicts() {
+    if (answerConflictsRef.current.size === 0) {
+      return;
+    }
+    answerConflictsRef.current.clear();
+    setAnswerConflictsState(new Map());
+  }
+
+  function deleteAnswerConflict(problemId: string) {
+    if (!answerConflictsRef.current.has(problemId)) {
+      return;
+    }
+    answerConflictsRef.current.delete(problemId);
+    setAnswerConflictsState(new Map(answerConflictsRef.current));
+  }
+
+  function recordAnswerTimestampFloor(
+    attemptId: string | null | undefined,
+    problemId: string,
+    clientUpdatedAt?: string | null,
+    lastSavedAt?: string | null,
+  ) {
+    if (!attemptId) {
+      return;
+    }
+    const key = getAnswerRevisionKey(attemptId, problemId);
+    let floorMs = lastClientUpdatedAtMsRef.current.get(key) ?? 0;
+    for (const candidate of [clientUpdatedAt, lastSavedAt]) {
+      if (!candidate) {
+        continue;
+      }
+      const parsed = Date.parse(candidate);
+      if (!Number.isNaN(parsed) && parsed > floorMs) {
+        floorMs = parsed;
+      }
+    }
+    if (floorMs > 0) {
+      lastClientUpdatedAtMsRef.current.set(key, floorMs);
+    }
+  }
+
   function bumpAnswerRevision(attemptId: string, problemId: string) {
     const key = getAnswerRevisionKey(attemptId, problemId);
     const nextRevision = (answerRevisionRef.current.get(key) ?? 0) + 1;
@@ -268,13 +352,12 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
     problemId: string,
     existingClientUpdatedAt?: string,
   ) {
-    const key = getAnswerRevisionKey(attemptId, problemId);
-    const lastLocalMs = lastClientUpdatedAtMsRef.current.get(key) ?? 0;
-    const existingMs = existingClientUpdatedAt ? Date.parse(existingClientUpdatedAt) : Number.NaN;
-    const floorMs = Number.isNaN(existingMs) ? lastLocalMs : Math.max(lastLocalMs, existingMs);
-    const nextMs = Math.max(Date.now(), floorMs + 1);
-    lastClientUpdatedAtMsRef.current.set(key, nextMs);
-    return new Date(nextMs).toISOString();
+    return computeNextMonotonicClientUpdatedAt(
+      lastClientUpdatedAtMsRef.current,
+      attemptId,
+      problemId,
+      existingClientUpdatedAt,
+    );
   }
 
   function buildRuntimeAnswers(data: ArenaPageData) {
@@ -309,6 +392,17 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
     const nextAnswers = buildRuntimeAnswers(data);
     let reconcileOutcome: "matched" | "conflict" | null = null;
 
+    if (nextAttemptId && data.activeAttempt) {
+      for (const serverEntry of data.activeAttempt.answers) {
+        recordAnswerTimestampFloor(
+          nextAttemptId,
+          serverEntry.competitionProblemId,
+          serverEntry.clientUpdatedAt,
+          serverEntry.lastSavedAt,
+        );
+      }
+    }
+
     if (!options.fromRefresh) {
       lastAppliedRefreshSeqRef.current = ++refreshSeqRef.current;
     }
@@ -320,6 +414,7 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
 
     if (!preservePending) {
       clearPendingSaves();
+      clearAnswerConflicts();
       if (nextAttemptId) {
         for (const problem of data.problems) {
           bumpAnswerRevision(nextAttemptId, problem.competitionProblemId);
@@ -327,8 +422,20 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
       }
     } else {
       const reconcilePending = options.reconcilePending;
+      let conflictsChanged = false;
+
+      for (const [conflictProblemId, conflict] of Array.from(answerConflictsRef.current.entries())) {
+        if (conflict.attemptId !== nextAttemptId) {
+          answerConflictsRef.current.delete(conflictProblemId);
+          conflictsChanged = true;
+        }
+      }
+
       // Preserve any already-committed local save that is strictly newer than this snapshot.
       for (const [problemId, snapshotAnswer] of nextAnswers.entries()) {
+        if (answerConflictsRef.current.has(problemId)) {
+          continue;
+        }
         const isReconcilingCurrentRevision = Boolean(
           reconcilePending &&
             nextAttemptId &&
@@ -353,6 +460,36 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
         if (!Number.isNaN(prevMs) && (Number.isNaN(snapMs) || prevMs > snapMs)) {
           nextAnswers.set(problemId, previousAnswer);
         }
+      }
+
+      // Refresh existing unresolved conflicts with the latest server version while keeping the retained draft separate.
+      for (const [problemId] of Array.from(answerConflictsRef.current.entries())) {
+        const previousDraft = answersRef.current.get(problemId);
+        const freshServer = nextAnswers.get(problemId);
+        if (!nextAttemptId || !freshServer || !previousDraft || previousDraft.attemptId !== nextAttemptId) {
+          answerConflictsRef.current.delete(problemId);
+          conflictsChanged = true;
+          continue;
+        }
+        if (
+          freshServer.lastSavedAt &&
+          freshServer.localValue === previousDraft.localValue &&
+          freshServer.statusFlag === previousDraft.statusFlag
+        ) {
+          answerConflictsRef.current.delete(problemId);
+          conflictsChanged = true;
+          continue;
+        }
+        answerConflictsRef.current.set(problemId, {
+          attemptId: nextAttemptId,
+          problemId,
+          serverAnswer: { ...freshServer },
+        });
+        conflictsChanged = true;
+        nextAnswers.set(problemId, {
+          ...previousDraft,
+          clientUpdatedAt: freshServer.clientUpdatedAt || previousDraft.clientUpdatedAt,
+        });
       }
 
       for (const [problemId, pending] of Array.from(pendingSavesRef.current.entries())) {
@@ -382,8 +519,23 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
               window.clearTimeout(pending.timeoutId);
             }
             pendingSavesRef.current.delete(problemId);
+            if (answerConflictsRef.current.delete(problemId)) {
+              conflictsChanged = true;
+            }
             reconcileOutcome = "matched";
             continue;
+          }
+          if (nextAttemptId && serverAnswer) {
+            answerConflictsRef.current.set(problemId, {
+              attemptId: nextAttemptId,
+              problemId,
+              serverAnswer: { ...serverAnswer },
+            });
+            conflictsChanged = true;
+            if (pending.timeoutId !== null) {
+              window.clearTimeout(pending.timeoutId);
+            }
+            pendingSavesRef.current.delete(problemId);
           }
           reconcileOutcome = "conflict";
         }
@@ -405,9 +557,16 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
               ? existing.answerTextNormalized
               : pending.value,
           statusFlag: pending.statusFlag,
-          clientUpdatedAt: pending.clientUpdatedAt,
+          clientUpdatedAt:
+            reconcileOutcome === "conflict" && problemId === reconcilePending?.problemId
+              ? existing.clientUpdatedAt
+              : pending.clientUpdatedAt,
           localValue: pending.value,
         });
+      }
+
+      if (conflictsChanged) {
+        setAnswerConflictsState(new Map(answerConflictsRef.current));
       }
     }
 
@@ -543,6 +702,227 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
     });
   }
 
+  async function flushSave(problemId: string, options?: FlushSaveOptions): Promise<SaveFlushResult> {
+    const pending = pendingSavesRef.current.get(problemId);
+    if (!pending) {
+      return { ok: true };
+    }
+    if (options?.attemptId && pending.attemptId !== options.attemptId) {
+      return { ok: true };
+    }
+
+    if (pending.timeoutId !== null) {
+      window.clearTimeout(pending.timeoutId);
+      pending.timeoutId = null;
+    }
+
+    const {
+      competitionId,
+      attemptId,
+      problemType,
+      revision,
+      clientUpdatedAt,
+      value,
+      statusFlag,
+    } = pending;
+
+    const existingInFlight = Array.from(inFlightSavesRef.current).find(
+      (entry) =>
+        entry.attemptId === attemptId &&
+        entry.problemId === problemId &&
+        entry.revision === revision,
+    );
+    if (existingInFlight) {
+      return existingInFlight.promise;
+    }
+
+    const revisionKey = getAnswerRevisionKey(attemptId, problemId);
+    const savePromise: Promise<SaveFlushResult> = (async () => {
+      try {
+        const response = await fetch(`/api/mathlete/competition/${competitionId}/answer`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            attemptId,
+            competitionProblemId: problemId,
+            problemType,
+            rawValue: value,
+            statusFlag,
+            clientUpdatedAt,
+          } satisfies Omit<SaveArenaAnswerInput, "actorUserId">),
+          keepalive: options?.keepalive,
+        });
+
+        const payload = await readJsonOrEmpty<{
+          code?: string;
+          message?: string;
+          machineCode?: string;
+          data?: { lastSavedAt?: string | null };
+        }>(response);
+
+        const isSameAttempt = activeAttemptIdRef.current === attemptId;
+        const isLatestRevision = answerRevisionRef.current.get(revisionKey) === revision;
+
+        if (payload.machineCode === "answer_write_conflict") {
+          if (!isSameAttempt || !isLatestRevision) {
+            return { ok: true, stale: true };
+          }
+
+          if (options?.keepalive) {
+            // Do not drop an unconfirmed draft without reading server truth.
+            return {
+              ok: false,
+              message:
+                payload.message ??
+                "Your answer could not be confirmed due to a version conflict.",
+            };
+          }
+
+          const matchedServer = await refreshState({
+            preservePending: true,
+            reconcilePending: {
+              attemptId,
+              problemId,
+              revision,
+              expectedValue: value,
+              expectedStatusFlag: statusFlag,
+            },
+          });
+
+          const supersededDuringRefresh =
+            activeAttemptIdRef.current === attemptId &&
+            answerRevisionRef.current.get(revisionKey) !== revision;
+          if (supersededDuringRefresh || activeAttemptIdRef.current !== attemptId) {
+            return { ok: true, stale: true };
+          }
+
+          if (matchedServer) {
+            return { ok: true };
+          }
+
+          const unresolvedConflict = answerConflictsRef.current.get(problemId);
+          const stillPending = pendingSavesRef.current.get(problemId);
+          if (
+            (unresolvedConflict && unresolvedConflict.attemptId === attemptId) ||
+            (stillPending && stillPending.attemptId === attemptId && stillPending.revision === revision)
+          ) {
+            const conflictMessage =
+              "Your draft differs from a newer saved answer on the server. Choose whether to save your answer or use the server answer before continuing.";
+            setRequestState("error");
+            setRequestMessage(conflictMessage);
+            return {
+              ok: false,
+              message: conflictMessage,
+            };
+          }
+
+          return {
+            ok: false,
+            message:
+              payload.message ??
+              "Could not reconcile your answer with the server. Check your connection and try again.",
+          };
+        }
+
+        if (!response.ok) {
+          if (isSameAttempt && !isLatestRevision) {
+            return { ok: true, stale: true };
+          }
+
+          if (isSameAttempt && !options?.keepalive && !isUnmountedRef.current) {
+            await refreshState({
+              preservePending: true,
+            });
+            const supersededDuringRefresh =
+              activeAttemptIdRef.current === attemptId &&
+              answerRevisionRef.current.get(revisionKey) !== revision;
+            if (supersededDuringRefresh) {
+              return { ok: true, stale: true };
+            }
+          }
+
+          return {
+            ok: false,
+            message: payload.message ?? "Could not save your answer. Please try again.",
+          };
+        }
+
+        if (!isSameAttempt || !isLatestRevision) {
+          return { ok: true, stale: true };
+        }
+
+        const currentPending = pendingSavesRef.current.get(problemId);
+        if (
+          currentPending &&
+          currentPending.attemptId === attemptId &&
+          currentPending.revision === revision
+        ) {
+          if (currentPending.timeoutId !== null) {
+            window.clearTimeout(currentPending.timeoutId);
+          }
+          pendingSavesRef.current.delete(problemId);
+        }
+
+        recordAnswerTimestampFloor(attemptId, problemId, clientUpdatedAt, payload.data?.lastSavedAt);
+        deleteAnswerConflict(problemId);
+
+        const nextAnswers = new Map(answersRef.current);
+        const existing = nextAnswers.get(problemId);
+        if (existing) {
+          nextAnswers.set(problemId, {
+            ...existing,
+            attemptId,
+            answerLatex:
+              problemType === "numeric" || problemType === "identification"
+                ? value
+                : existing.answerLatex,
+            answerTextNormalized:
+              problemType === "numeric" || problemType === "identification"
+                ? existing.answerTextNormalized
+                : value,
+            statusFlag,
+            lastSavedAt: payload.data?.lastSavedAt ?? existing.lastSavedAt,
+            clientUpdatedAt,
+            localValue: value,
+          });
+          answersRef.current = nextAnswers;
+          setAnswersState(new Map(nextAnswers));
+        }
+
+        return { ok: true };
+      } catch {
+        const isSameAttempt = activeAttemptIdRef.current === attemptId;
+        const isLatestRevision = answerRevisionRef.current.get(revisionKey) === revision;
+        if (isSameAttempt && !isLatestRevision) {
+          return { ok: true, stale: true };
+        }
+
+        if (isSameAttempt) {
+          setConnectionState("offline");
+        }
+        return {
+          ok: false,
+          message: "Could not save your answer. Check your connection and try again.",
+        };
+      }
+    })();
+
+    const inFlightEntry: InFlightSave = {
+      attemptId,
+      problemId,
+      revision,
+      promise: savePromise,
+    };
+    inFlightSavesRef.current.add(inFlightEntry);
+    try {
+      return await savePromise;
+    } finally {
+      inFlightSavesRef.current.delete(inFlightEntry);
+    }
+  }
+
   async function flushAllSaves(options?: FlushSaveOptions): Promise<FlushAllSavesResult> {
     const targetAttemptId = options?.attemptId ?? activeAttemptIdRef.current;
     if (!targetAttemptId) {
@@ -607,6 +987,17 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
     const firstErrorMessage = problemErrors.values().next().value ?? null;
     if (firstErrorMessage) {
       return { ok: false, errorMessage: firstErrorMessage };
+    }
+
+    const unresolvedConflict = Array.from(answerConflictsRef.current.values()).find(
+      (conflict) => conflict.attemptId === targetAttemptId,
+    );
+    if (unresolvedConflict) {
+      return {
+        ok: false,
+        errorMessage:
+          "Your draft differs from a newer saved answer on the server. Choose whether to save your answer or use the server answer before continuing.",
+      };
     }
 
     const hasRemainingPending = Array.from(pendingSavesRef.current.values()).some(
@@ -1061,224 +1452,6 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
     }
   }
 
-  async function flushSave(problemId: string, options?: FlushSaveOptions): Promise<SaveFlushResult> {
-    const pending = pendingSavesRef.current.get(problemId);
-    if (!pending) {
-      return { ok: true };
-    }
-    if (options?.attemptId && pending.attemptId !== options.attemptId) {
-      return { ok: true };
-    }
-
-    if (pending.timeoutId !== null) {
-      window.clearTimeout(pending.timeoutId);
-      pending.timeoutId = null;
-    }
-
-    const {
-      competitionId,
-      attemptId,
-      problemType,
-      revision,
-      clientUpdatedAt,
-      value,
-      statusFlag,
-    } = pending;
-
-    const existingInFlight = Array.from(inFlightSavesRef.current).find(
-      (entry) =>
-        entry.attemptId === attemptId &&
-        entry.problemId === problemId &&
-        entry.revision === revision,
-    );
-    if (existingInFlight) {
-      return existingInFlight.promise;
-    }
-
-    const revisionKey = getAnswerRevisionKey(attemptId, problemId);
-    const savePromise: Promise<SaveFlushResult> = (async () => {
-      try {
-        const response = await fetch(`/api/mathlete/competition/${competitionId}/answer`, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({
-            attemptId,
-            competitionProblemId: problemId,
-            problemType,
-            rawValue: value,
-            statusFlag,
-            clientUpdatedAt,
-          } satisfies Omit<SaveArenaAnswerInput, "actorUserId">),
-          keepalive: options?.keepalive,
-        });
-
-        const payload = await readJsonOrEmpty<{
-          code?: string;
-          message?: string;
-          machineCode?: string;
-          data?: { lastSavedAt?: string | null };
-        }>(response);
-
-        const isSameAttempt = activeAttemptIdRef.current === attemptId;
-        const isLatestRevision = answerRevisionRef.current.get(revisionKey) === revision;
-
-        if (payload.machineCode === "answer_write_conflict") {
-          if (!isSameAttempt || !isLatestRevision) {
-            return { ok: true, stale: true };
-          }
-
-          if (options?.keepalive) {
-            // Do not drop an unconfirmed draft without reading server truth.
-            return {
-              ok: false,
-              message:
-                payload.message ??
-                "Your answer could not be confirmed due to a version conflict.",
-            };
-          }
-
-          const matchedServer = await refreshState({
-            preservePending: true,
-            reconcilePending: {
-              attemptId,
-              problemId,
-              revision,
-              expectedValue: value,
-              expectedStatusFlag: statusFlag,
-            },
-          });
-
-          const supersededDuringRefresh =
-            activeAttemptIdRef.current === attemptId &&
-            answerRevisionRef.current.get(revisionKey) !== revision;
-          if (supersededDuringRefresh || activeAttemptIdRef.current !== attemptId) {
-            return { ok: true, stale: true };
-          }
-
-          if (matchedServer) {
-            return { ok: true };
-          }
-
-          const stillPending = pendingSavesRef.current.get(problemId);
-          if (
-            stillPending &&
-            stillPending.attemptId === attemptId &&
-            stillPending.revision === revision
-          ) {
-            const conflictMessage =
-              "Your draft differs from a newer saved answer on the server. Review and save your answer before continuing.";
-            setRequestState("error");
-            setRequestMessage(conflictMessage);
-            return {
-              ok: false,
-              message: conflictMessage,
-            };
-          }
-
-          return {
-            ok: false,
-            message:
-              payload.message ??
-              "Could not reconcile your answer with the server. Check your connection and try again.",
-          };
-        }
-
-        if (!response.ok) {
-          if (isSameAttempt && !isLatestRevision) {
-            return { ok: true, stale: true };
-          }
-
-          if (isSameAttempt && !options?.keepalive && !isUnmountedRef.current) {
-            await refreshState({
-              preservePending: true,
-            });
-            const supersededDuringRefresh =
-              activeAttemptIdRef.current === attemptId &&
-              answerRevisionRef.current.get(revisionKey) !== revision;
-            if (supersededDuringRefresh) {
-              return { ok: true, stale: true };
-            }
-          }
-
-          return {
-            ok: false,
-            message: payload.message ?? "Could not save your answer. Please try again.",
-          };
-        }
-
-        if (!isSameAttempt || !isLatestRevision) {
-          return { ok: true, stale: true };
-        }
-
-        const currentPending = pendingSavesRef.current.get(problemId);
-        if (
-          currentPending &&
-          currentPending.attemptId === attemptId &&
-          currentPending.revision === revision
-        ) {
-          if (currentPending.timeoutId !== null) {
-            window.clearTimeout(currentPending.timeoutId);
-          }
-          pendingSavesRef.current.delete(problemId);
-        }
-
-        const nextAnswers = new Map(answersRef.current);
-        const existing = nextAnswers.get(problemId);
-        if (existing) {
-          nextAnswers.set(problemId, {
-            ...existing,
-            attemptId,
-            answerLatex:
-              problemType === "numeric" || problemType === "identification"
-                ? value
-                : existing.answerLatex,
-            answerTextNormalized:
-              problemType === "numeric" || problemType === "identification"
-                ? existing.answerTextNormalized
-                : value,
-            statusFlag,
-            lastSavedAt: payload.data?.lastSavedAt ?? existing.lastSavedAt,
-            clientUpdatedAt,
-            localValue: value,
-          });
-          answersRef.current = nextAnswers;
-          setAnswersState(new Map(nextAnswers));
-        }
-
-        return { ok: true };
-      } catch {
-        const isSameAttempt = activeAttemptIdRef.current === attemptId;
-        const isLatestRevision = answerRevisionRef.current.get(revisionKey) === revision;
-        if (isSameAttempt && !isLatestRevision) {
-          return { ok: true, stale: true };
-        }
-
-        if (isSameAttempt) {
-          setConnectionState("offline");
-        }
-        return {
-          ok: false,
-          message: "Could not save your answer. Check your connection and try again.",
-        };
-      }
-    })();
-
-    const inFlightEntry: InFlightSave = {
-      attemptId,
-      problemId,
-      revision,
-      promise: savePromise,
-    };
-    inFlightSavesRef.current.add(inFlightEntry);
-    try {
-      return await savePromise;
-    } finally {
-      inFlightSavesRef.current.delete(inFlightEntry);
-    }
-  }
-
   function queueSave(
     problem: ArenaProblem,
     value: string,
@@ -1315,12 +1488,22 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
 
   function updateAnswer(problem: ArenaProblem, value: string, explicitStatusFlag?: AnswerStatusFlag) {
     const existing = answersRef.current.get(problem.competitionProblemId);
+    const conflict = answerConflictsRef.current.get(problem.competitionProblemId);
     const attemptId = pageData.activeAttempt?.id ?? "";
     const nextStatusFlag = resolvePersistedAnswerStatusFlag(
       problem.type,
       value,
       explicitStatusFlag,
     );
+    if (conflict && conflict.attemptId === attemptId) {
+      recordAnswerTimestampFloor(
+        attemptId,
+        problem.competitionProblemId,
+        conflict.serverAnswer.clientUpdatedAt,
+        conflict.serverAnswer.lastSavedAt,
+      );
+      deleteAnswerConflict(problem.competitionProblemId);
+    }
     const nextAnswers = new Map(answersRef.current);
     nextAnswers.set(problem.competitionProblemId, {
       id: existing?.id ?? `blank-${problem.competitionProblemId}`,
@@ -1331,7 +1514,7 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
         problem.type === "numeric" || problem.type === "identification" ? existing?.answerTextNormalized ?? "" : value,
       statusFlag: nextStatusFlag,
       lastSavedAt: existing?.lastSavedAt ?? "",
-      clientUpdatedAt: existing?.clientUpdatedAt ?? "",
+      clientUpdatedAt: conflict?.serverAnswer.clientUpdatedAt || existing?.clientUpdatedAt || "",
       localValue: value,
     });
 
@@ -1341,7 +1524,88 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
       return;
     }
     const revision = bumpAnswerRevision(attemptId, problem.competitionProblemId);
-    queueSave(problem, value, nextStatusFlag, attemptId, revision, existing?.clientUpdatedAt);
+    queueSave(
+      problem,
+      value,
+      nextStatusFlag,
+      attemptId,
+      revision,
+      conflict?.serverAnswer.clientUpdatedAt || existing?.clientUpdatedAt,
+    );
+  }
+
+  async function resolveConflictKeepLocal(problem: ArenaProblem) {
+    const attemptId = pageData.activeAttempt?.id;
+    const conflict = answerConflictsRef.current.get(problem.competitionProblemId);
+    const currentDraft = answersRef.current.get(problem.competitionProblemId);
+    if (!attemptId || !conflict || conflict.attemptId !== attemptId || !currentDraft) {
+      return;
+    }
+
+    recordAnswerTimestampFloor(
+      attemptId,
+      problem.competitionProblemId,
+      conflict.serverAnswer.clientUpdatedAt,
+      conflict.serverAnswer.lastSavedAt,
+    );
+    deleteAnswerConflict(problem.competitionProblemId);
+    const revision = bumpAnswerRevision(attemptId, problem.competitionProblemId);
+    queueSave(
+      problem,
+      currentDraft.localValue,
+      currentDraft.statusFlag,
+      attemptId,
+      revision,
+      conflict.serverAnswer.clientUpdatedAt,
+    );
+    setRequestState("pending");
+    setRequestMessage(null);
+    const result = await flushSave(problem.competitionProblemId, { attemptId });
+    if (activeAttemptIdRef.current !== attemptId) {
+      return;
+    }
+    if (!result.ok) {
+      setRequestState("error");
+      setRequestMessage(result.message);
+      return;
+    }
+    if (answerConflictsRef.current.size === 0) {
+      setRequestState("idle");
+      setRequestMessage(null);
+    }
+  }
+
+  function resolveConflictKeepServer(problem: ArenaProblem) {
+    const attemptId = pageData.activeAttempt?.id;
+    const conflict = answerConflictsRef.current.get(problem.competitionProblemId);
+    if (!attemptId || !conflict || conflict.attemptId !== attemptId) {
+      return;
+    }
+
+    const pending = pendingSavesRef.current.get(problem.competitionProblemId);
+    if (pending && pending.attemptId === attemptId) {
+      if (pending.timeoutId !== null) {
+        window.clearTimeout(pending.timeoutId);
+      }
+      pendingSavesRef.current.delete(problem.competitionProblemId);
+    }
+    recordAnswerTimestampFloor(
+      attemptId,
+      problem.competitionProblemId,
+      conflict.serverAnswer.clientUpdatedAt,
+      conflict.serverAnswer.lastSavedAt,
+    );
+    deleteAnswerConflict(problem.competitionProblemId);
+    bumpAnswerRevision(attemptId, problem.competitionProblemId);
+
+    const nextAnswers = new Map(answersRef.current);
+    nextAnswers.set(problem.competitionProblemId, { ...conflict.serverAnswer });
+    answersRef.current = nextAnswers;
+    setAnswersState(new Map(nextAnswers));
+    if (answerConflictsRef.current.size === 0) {
+      setRequestState("idle");
+      setRequestMessage(null);
+    }
   }
 
   const answers = answersState;
@@ -1352,6 +1616,14 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
   const selectedAnswer = selectedProblem
     ? answers.get(selectedProblem.competitionProblemId)
     : undefined;
+  const selectedConflict = selectedProblem
+    ? answerConflictsState.get(selectedProblem.competitionProblemId)
+    : undefined;
+  const otherConflicts = Array.from(answerConflictsState.values()).filter(
+    (conflict) =>
+      conflict.attemptId === pageData.activeAttempt?.id &&
+      conflict.problemId !== selectedProblem?.competitionProblemId,
+  );
   const canStart = Boolean(
     pageData.attemptsRemaining > 0 &&
       ((pageData.registration?.status === "registered" && pageData.registration.actorCanStart) ||
@@ -1801,6 +2073,75 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
                 />
               </div>
             )}
+
+            {selectedConflict ? (
+              <Alert variant="destructive" className="mb-6">
+                <p className="mb-2 text-sm font-semibold">
+                  Answer conflict on {selectedProblemTitle}
+                </p>
+                <AlertDescription>
+                  Another session saved a newer version of this answer. Choose which version to keep
+                  before submitting.
+                </AlertDescription>
+                <div className="mt-3 grid gap-1 text-xs sm:grid-cols-2">
+                  <p>
+                    <span className="font-semibold">Your unsaved draft:</span>{" "}
+                    {formatConflictAnswerPreview(selectedProblem, selectedAnswer)}
+                  </p>
+                  <p>
+                    <span className="font-semibold">Saved on server:</span>{" "}
+                    {formatConflictAnswerPreview(selectedProblem, selectedConflict.serverAnswer)}
+                  </p>
+                </div>
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={!canWrite || requestState === "pending"}
+                    onClick={() => void resolveConflictKeepLocal(selectedProblem)}
+                  >
+                    Save my answer
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={requestState === "pending"}
+                    onClick={() => resolveConflictKeepServer(selectedProblem)}
+                  >
+                    Use server answer
+                  </Button>
+                </div>
+              </Alert>
+            ) : otherConflicts.length > 0 ? (
+              <Alert variant="destructive" className="mb-6">
+                <p className="mb-2 text-sm font-semibold">Unresolved answer conflict</p>
+                <AlertDescription>
+                  Resolve the saved answer conflict before submitting.
+                </AlertDescription>
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  {otherConflicts.map((conflict) => {
+                    const problem = pageData.problems.find(
+                      (entry) => entry.competitionProblemId === conflict.problemId,
+                    );
+                    if (!problem) {
+                      return null;
+                    }
+                    return (
+                      <Button
+                        key={conflict.problemId}
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => setSelectedProblemId(problem.competitionProblemId)}
+                      >
+                        Review Problem #{problem.orderIndex}
+                      </Button>
+                    );
+                  })}
+                </div>
+              </Alert>
+            ) : null}
 
             {!pageData.registration?.actorCanWrite ? (
               <Alert className="mb-6">

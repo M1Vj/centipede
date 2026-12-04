@@ -1774,6 +1774,243 @@ describe("ArenaExperience", () => {
     expect(routerPushMock).not.toHaveBeenCalled();
   });
 
+  test("resolves 409 conflict by saving local draft with a timestamp strictly newer than a future server clock and unblocks Review", async () => {
+    const runtimeData = buildPageData("arena_runtime");
+    runtimeData.activeAttempt = {
+      id: "attempt-1",
+      competitionId: "competition-1",
+      registrationId: "registration-1",
+      attemptNo: 1,
+      status: "in_progress",
+      startedAt: "2026-04-22T12:00:00.000Z",
+      submittedAt: null,
+      totalTimeSeconds: 0,
+      remainingSeconds: 1800,
+      effectiveAttemptDeadlineAt: "2026-04-22T12:30:00.000Z",
+      attemptBaseDeadlineAt: "2026-04-22T12:30:00.000Z",
+      scheduledCompetitionEndCapAt: "2026-04-22T13:00:00.000Z",
+      answers: [
+        {
+          id: "answer-1",
+          attemptId: "attempt-1",
+          competitionProblemId: "cp-1",
+          answerLatex: "",
+          answerTextNormalized: "",
+          statusFlag: "blank",
+          lastSavedAt: "",
+          clientUpdatedAt: "",
+        },
+      ],
+    };
+    runtimeData.latestAttempt = runtimeData.activeAttempt;
+
+    // Simulate another session whose clock is 10 minutes ahead of this browser's clock.
+    const futureServerMs = Date.now() + 10 * 60 * 1000;
+    const futureServerIso = new Date(futureServerMs).toISOString();
+    let serverStoredClientUpdatedAtMs = futureServerMs;
+    let serverStoredValue = "100";
+
+    const postedTimestamps: number[] = [];
+
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/answer")) {
+        const body = JSON.parse(String(init?.body)) as {
+          rawValue: string;
+          clientUpdatedAt: string;
+        };
+        const incomingMs = Date.parse(body.clientUpdatedAt);
+        postedTimestamps.push(incomingMs);
+        // Mirror DB RPC constraint: attempt_answers.client_updated_at < excluded.client_updated_at
+        if (incomingMs <= serverStoredClientUpdatedAtMs) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                code: "save_failed",
+                message: "Answer save failed.",
+                machineCode: "answer_write_conflict",
+                data: { lastSavedAt: new Date(serverStoredClientUpdatedAtMs).toISOString() },
+              }),
+              { status: 409 },
+            ),
+          );
+        }
+        serverStoredClientUpdatedAtMs = incomingMs;
+        serverStoredValue = body.rawValue;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              machineCode: "ok",
+              data: { lastSavedAt: new Date(incomingMs).toISOString() },
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+
+      const snapshot = structuredClone(runtimeData);
+      snapshot.activeAttempt!.answers[0] = {
+        id: "answer-1",
+        attemptId: "attempt-1",
+        competitionProblemId: "cp-1",
+        answerLatex: serverStoredValue,
+        answerTextNormalized: serverStoredValue,
+        statusFlag: "filled",
+        lastSavedAt: futureServerIso,
+        clientUpdatedAt: new Date(serverStoredClientUpdatedAtMs).toISOString(),
+      };
+      return Promise.resolve(new Response(JSON.stringify({ data: snapshot }), { status: 200 }));
+    });
+
+    render(<ArenaExperience initialData={runtimeData} />);
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Your answer" }), {
+      target: { value: "42" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Review & Submit" }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Answer conflict on Problem #1/i)).toBeInTheDocument();
+    });
+    expect(screen.getByText(/42 \(Filled\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/100 \(Filled\)/i)).toBeInTheDocument();
+    expect(routerPushMock).not.toHaveBeenCalled();
+    expect(postedTimestamps).toHaveLength(1);
+    expect(postedTimestamps[0]).toBeLessThan(futureServerMs);
+
+    // Choose "Save my answer" -> must post a timestamp strictly newer than futureServerMs and succeed.
+    fireEvent.click(screen.getByRole("button", { name: "Save my answer" }));
+
+    await waitFor(() => {
+      expect(screen.queryByText(/Answer conflict on Problem #1/i)).not.toBeInTheDocument();
+    });
+    expect(postedTimestamps).toHaveLength(2);
+    expect(postedTimestamps[1]).toBeGreaterThan(futureServerMs);
+    expect(serverStoredValue).toBe("42");
+
+    // Review & Submit now advances cleanly.
+    fireEvent.click(screen.getByRole("button", { name: "Review & Submit" }));
+    await waitFor(() => {
+      expect(routerPushMock).toHaveBeenCalledWith(
+        "/mathlete/competition/competition-1/review?attemptId=attempt-1",
+      );
+    });
+  });
+
+  test("resolves 409 conflict by adopting the server answer or making a fresh edit past a future server clock", async () => {
+    const runtimeData = buildPageData("arena_runtime");
+    runtimeData.activeAttempt = {
+      id: "attempt-1",
+      competitionId: "competition-1",
+      registrationId: "registration-1",
+      attemptNo: 1,
+      status: "in_progress",
+      startedAt: "2026-04-22T12:00:00.000Z",
+      submittedAt: null,
+      totalTimeSeconds: 0,
+      remainingSeconds: 1800,
+      effectiveAttemptDeadlineAt: "2026-04-22T12:30:00.000Z",
+      attemptBaseDeadlineAt: "2026-04-22T12:30:00.000Z",
+      scheduledCompetitionEndCapAt: "2026-04-22T13:00:00.000Z",
+      answers: [
+        {
+          id: "answer-1",
+          attemptId: "attempt-1",
+          competitionProblemId: "cp-1",
+          answerLatex: "",
+          answerTextNormalized: "",
+          statusFlag: "blank",
+          lastSavedAt: "",
+          clientUpdatedAt: "",
+        },
+      ],
+    };
+    runtimeData.latestAttempt = runtimeData.activeAttempt;
+
+    const futureServerMs = Date.now() + 10 * 60 * 1000;
+    let serverStoredClientUpdatedAtMs = futureServerMs;
+    let serverStoredValue = "100";
+
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/answer")) {
+        const body = JSON.parse(String(init?.body)) as {
+          rawValue: string;
+          clientUpdatedAt: string;
+        };
+        const incomingMs = Date.parse(body.clientUpdatedAt);
+        if (incomingMs <= serverStoredClientUpdatedAtMs) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                code: "save_failed",
+                message: "Answer save failed.",
+                machineCode: "answer_write_conflict",
+                data: { lastSavedAt: new Date(serverStoredClientUpdatedAtMs).toISOString() },
+              }),
+              { status: 409 },
+            ),
+          );
+        }
+        serverStoredClientUpdatedAtMs = incomingMs;
+        serverStoredValue = body.rawValue;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              machineCode: "ok",
+              data: { lastSavedAt: new Date(incomingMs).toISOString() },
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+
+      const snapshot = structuredClone(runtimeData);
+      snapshot.activeAttempt!.answers[0] = {
+        id: "answer-1",
+        attemptId: "attempt-1",
+        competitionProblemId: "cp-1",
+        answerLatex: serverStoredValue,
+        answerTextNormalized: serverStoredValue,
+        statusFlag: "filled",
+        lastSavedAt: new Date(serverStoredClientUpdatedAtMs).toISOString(),
+        clientUpdatedAt: new Date(serverStoredClientUpdatedAtMs).toISOString(),
+      };
+      return Promise.resolve(new Response(JSON.stringify({ data: snapshot }), { status: 200 }));
+    });
+
+    render(<ArenaExperience initialData={runtimeData} />);
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Your answer" }), {
+      target: { value: "42" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Review & Submit" }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Answer conflict on Problem #1/i)).toBeInTheDocument();
+    });
+
+    // Choose "Use server answer" -> adopts "100" without overwriting server.
+    fireEvent.click(screen.getByRole("button", { name: "Use server answer" }));
+    expect(screen.queryByText(/Answer conflict on Problem #1/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Your answer" })).toHaveValue("100");
+    expect(serverStoredValue).toBe("100");
+
+    // A subsequent edit on this lagging browser must still beat futureServerMs and save cleanly.
+    fireEvent.change(screen.getByRole("textbox", { name: "Your answer" }), {
+      target: { value: "77" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Review & Submit" }));
+
+    await waitFor(() => {
+      expect(routerPushMock).toHaveBeenCalledWith(
+        "/mathlete/competition/competition-1/review?attemptId=attempt-1",
+      );
+    });
+    expect(serverStoredValue).toBe("77");
+    expect(serverStoredClientUpdatedAtMs).toBeGreaterThan(futureServerMs);
+  });
+
   test("blocks competition-end automatic submission when 409 answer_write_conflict returns a different server value", async () => {
     const runtimeData = buildPageData("arena_runtime");
     runtimeData.activeAttempt = {
