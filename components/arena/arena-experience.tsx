@@ -70,6 +70,8 @@ type ApplyPageDataOptions = {
     attemptId: string;
     problemId: string;
     revision: number;
+    expectedValue: string;
+    expectedStatusFlag: AnswerStatusFlag;
   };
 };
 
@@ -305,6 +307,7 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
     const attemptTransitioned = previousAttemptId !== null && previousAttemptId !== nextAttemptId;
     const preservePending = Boolean(options.preservePending && sameActiveAttempt);
     const nextAnswers = buildRuntimeAnswers(data);
+    let reconcileOutcome: "matched" | "conflict" | null = null;
 
     if (!options.fromRefresh) {
       lastAppliedRefreshSeqRef.current = ++refreshSeqRef.current;
@@ -353,18 +356,36 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
       }
 
       for (const [problemId, pending] of Array.from(pendingSavesRef.current.entries())) {
-        if (
-          pending.attemptId !== nextAttemptId ||
-          (reconcilePending &&
-            problemId === reconcilePending.problemId &&
-            pending.attemptId === reconcilePending.attemptId &&
-            pending.revision === reconcilePending.revision)
-        ) {
+        if (pending.attemptId !== nextAttemptId) {
           if (pending.timeoutId !== null) {
             window.clearTimeout(pending.timeoutId);
           }
           pendingSavesRef.current.delete(problemId);
           continue;
+        }
+
+        if (
+          reconcilePending &&
+          problemId === reconcilePending.problemId &&
+          pending.attemptId === reconcilePending.attemptId &&
+          pending.revision === reconcilePending.revision
+        ) {
+          const serverAnswer = nextAnswers.get(problemId);
+          const serverMatchesDraft = Boolean(
+            serverAnswer &&
+              serverAnswer.lastSavedAt &&
+              serverAnswer.localValue === reconcilePending.expectedValue &&
+              serverAnswer.statusFlag === reconcilePending.expectedStatusFlag,
+          );
+          if (serverMatchesDraft) {
+            if (pending.timeoutId !== null) {
+              window.clearTimeout(pending.timeoutId);
+            }
+            pendingSavesRef.current.delete(problemId);
+            reconcileOutcome = "matched";
+            continue;
+          }
+          reconcileOutcome = "conflict";
         }
 
         const existing = nextAnswers.get(problemId);
@@ -405,6 +426,8 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
       setRequestState("idle");
       setRequestMessage(null);
     }
+
+    return reconcileOutcome;
   }
 
   const applyInitialData = useEffectEvent(applyPageData);
@@ -486,13 +509,16 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
       }
 
       lastAppliedRefreshSeqRef.current = requestSeq;
-      applyPageData(payload.data, {
+      const reconcileOutcome = applyPageData(payload.data, {
         preservePending: options?.preservePending ?? true,
         resetRequest: options?.resetRequest,
         fromRefresh: true,
         reconcilePending: options?.reconcilePending,
       });
       setConnectionState("live");
+      if (options?.reconcilePending) {
+        return reconcileOutcome === "matched";
+      }
       return true;
     } catch {
       if (!isUnmountedRef.current && requestSeq >= lastAppliedRefreshSeqRef.current) {
@@ -1104,37 +1130,51 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
           }
 
           if (options?.keepalive) {
-            const currentPending = pendingSavesRef.current.get(problemId);
-            if (
-              currentPending &&
-              currentPending.attemptId === attemptId &&
-              currentPending.revision === revision
-            ) {
-              if (currentPending.timeoutId !== null) {
-                window.clearTimeout(currentPending.timeoutId);
-              }
-              pendingSavesRef.current.delete(problemId);
-            }
-            return { ok: true };
+            // Do not drop an unconfirmed draft without reading server truth.
+            return {
+              ok: false,
+              message:
+                payload.message ??
+                "Your answer could not be confirmed due to a version conflict.",
+            };
           }
 
-          const refreshed = await refreshState({
+          const matchedServer = await refreshState({
             preservePending: true,
             reconcilePending: {
               attemptId,
               problemId,
               revision,
+              expectedValue: value,
+              expectedStatusFlag: statusFlag,
             },
           });
-          if (refreshed) {
-            return { ok: true };
-          }
 
           const supersededDuringRefresh =
             activeAttemptIdRef.current === attemptId &&
             answerRevisionRef.current.get(revisionKey) !== revision;
-          if (supersededDuringRefresh) {
+          if (supersededDuringRefresh || activeAttemptIdRef.current !== attemptId) {
             return { ok: true, stale: true };
+          }
+
+          if (matchedServer) {
+            return { ok: true };
+          }
+
+          const stillPending = pendingSavesRef.current.get(problemId);
+          if (
+            stillPending &&
+            stillPending.attemptId === attemptId &&
+            stillPending.revision === revision
+          ) {
+            const conflictMessage =
+              "Your draft differs from a newer saved answer on the server. Review and save your answer before continuing.";
+            setRequestState("error");
+            setRequestMessage(conflictMessage);
+            return {
+              ok: false,
+              message: conflictMessage,
+            };
           }
 
           return {

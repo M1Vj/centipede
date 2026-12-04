@@ -1561,8 +1561,8 @@ describe("ArenaExperience", () => {
       id: "answer-1",
       attemptId: "attempt-1",
       competitionProblemId: "cp-1",
-      answerLatex: "100",
-      answerTextNormalized: "100",
+      answerLatex: "42",
+      answerTextNormalized: "42",
       statusFlag: "filled",
       lastSavedAt: "2026-04-22T12:05:00.000Z",
       clientUpdatedAt: "2026-04-22T12:05:00.000Z",
@@ -1624,14 +1624,14 @@ describe("ArenaExperience", () => {
       expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith("/state"))).toBe(true);
     });
 
-    // Sibling dirty answer on Q2 is preserved across conflict reconciliation.
+    // Sibling dirty answer on Q2 is preserved across lost-acknowledgement reconciliation.
     expect(screen.getByRole("textbox", { name: "Your answer" })).toHaveValue("99");
 
-    // Switching back to Q1 shows server's authoritative "100" (not clobbered by rejected "42").
+    // Switching back to Q1 confirms the server persisted the same value "42".
     fireEvent.click(screen.getByRole("button", { name: "Q1 Filled" }));
-    expect(screen.getByRole("textbox", { name: "Your answer" })).toHaveValue("100");
+    expect(screen.getByRole("textbox", { name: "Your answer" })).toHaveValue("42");
 
-    // Review & Submit is not deadlocked by the reconciled conflict, and saves Q2.
+    // Review & Submit is not deadlocked after same-value lost-ack recovery, and saves Q2.
     fireEvent.click(screen.getByRole("button", { name: "Review & Submit" }));
 
     await waitFor(() => {
@@ -1646,6 +1646,224 @@ describe("ArenaExperience", () => {
     expect(answerBodies).toContainEqual(
       expect.objectContaining({ competitionProblemId: "cp-2", rawValue: "99" }),
     );
+  });
+
+  test("retains draft and blocks Review & Submit when 409 answer_write_conflict returns a different server value", async () => {
+    const runtimeData = buildPageData("arena_runtime");
+    runtimeData.problems.push({
+      competitionProblemId: "cp-2",
+      competitionId: "competition-1",
+      problemId: "problem-2",
+      orderIndex: 2,
+      points: 5,
+      type: "numeric",
+      contentLatex: "3+3",
+      explanationLatex: "",
+      options: [],
+      imagePath: null,
+      tags: [],
+      difficulty: "easy",
+    });
+    runtimeData.activeAttempt = {
+      id: "attempt-1",
+      competitionId: "competition-1",
+      registrationId: "registration-1",
+      attemptNo: 1,
+      status: "in_progress",
+      startedAt: "2026-04-22T12:00:00.000Z",
+      submittedAt: null,
+      totalTimeSeconds: 0,
+      remainingSeconds: 1800,
+      effectiveAttemptDeadlineAt: "2026-04-22T12:30:00.000Z",
+      attemptBaseDeadlineAt: "2026-04-22T12:30:00.000Z",
+      scheduledCompetitionEndCapAt: "2026-04-22T13:00:00.000Z",
+      answers: [
+        {
+          id: "answer-1",
+          attemptId: "attempt-1",
+          competitionProblemId: "cp-1",
+          answerLatex: "",
+          answerTextNormalized: "",
+          statusFlag: "blank",
+          lastSavedAt: "",
+          clientUpdatedAt: "",
+        },
+        {
+          id: "answer-2",
+          attemptId: "attempt-1",
+          competitionProblemId: "cp-2",
+          answerLatex: "",
+          answerTextNormalized: "",
+          statusFlag: "blank",
+          lastSavedAt: "",
+          clientUpdatedAt: "",
+        },
+      ],
+    };
+    runtimeData.latestAttempt = runtimeData.activeAttempt;
+
+    const differentServerData = structuredClone(runtimeData);
+    differentServerData.activeAttempt!.answers[0] = {
+      id: "answer-1",
+      attemptId: "attempt-1",
+      competitionProblemId: "cp-1",
+      answerLatex: "100",
+      answerTextNormalized: "100",
+      statusFlag: "filled",
+      lastSavedAt: "2026-04-22T12:05:00.000Z",
+      clientUpdatedAt: "2026-04-22T12:05:00.000Z",
+    };
+
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/answer")) {
+        const body = JSON.parse(String(init?.body)) as { competitionProblemId: string };
+        if (body.competitionProblemId === "cp-1") {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                code: "save_failed",
+                message: "Answer save failed.",
+                machineCode: "answer_write_conflict",
+                data: { lastSavedAt: "2026-04-22T12:05:00.000Z" },
+              }),
+              { status: 409 },
+            ),
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ machineCode: "ok", data: { lastSavedAt: "2026-04-22T12:06:00.000Z" } }),
+            { status: 200 },
+          ),
+        );
+      }
+
+      return Promise.resolve(
+        new Response(JSON.stringify({ data: differentServerData }), { status: 200 }),
+      );
+    });
+
+    render(<ArenaExperience initialData={runtimeData} />);
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Your answer" }), {
+      target: { value: "42" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Q2 Blank" }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/differs from a newer saved answer on the server/i),
+      ).toBeInTheDocument();
+    });
+
+    // Sibling dirty answer on Q2 is still preserved, and Q1 retains the user's draft "42" (not silently replaced by "100").
+    fireEvent.change(screen.getByRole("textbox", { name: "Your answer" }), {
+      target: { value: "99" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Q1 Filled" }));
+    expect(screen.getByRole("textbox", { name: "Your answer" })).toHaveValue("42");
+
+    // Clicking Review & Submit MUST remain blocked until the conflict is resolved.
+    fireEvent.click(screen.getByRole("button", { name: "Review & Submit" }));
+    await waitFor(() => {
+      expect(
+        screen.getByText(/differs from a newer saved answer on the server/i),
+      ).toBeInTheDocument();
+    });
+    expect(routerPushMock).not.toHaveBeenCalled();
+  });
+
+  test("blocks competition-end automatic submission when 409 answer_write_conflict returns a different server value", async () => {
+    const runtimeData = buildPageData("arena_runtime");
+    runtimeData.activeAttempt = {
+      id: "attempt-1",
+      competitionId: "competition-1",
+      registrationId: "registration-1",
+      attemptNo: 1,
+      status: "in_progress",
+      startedAt: "2026-04-22T12:00:00.000Z",
+      submittedAt: null,
+      totalTimeSeconds: 0,
+      remainingSeconds: 900,
+      effectiveAttemptDeadlineAt: "2026-04-22T12:30:00.000Z",
+      attemptBaseDeadlineAt: "2026-04-22T12:30:00.000Z",
+      scheduledCompetitionEndCapAt: "2026-04-22T13:00:00.000Z",
+      answers: [
+        {
+          id: "answer-1",
+          attemptId: "attempt-1",
+          competitionProblemId: "cp-1",
+          answerLatex: "",
+          answerTextNormalized: "",
+          statusFlag: "blank",
+          lastSavedAt: "",
+          clientUpdatedAt: "",
+        },
+      ],
+    };
+    runtimeData.latestAttempt = runtimeData.activeAttempt;
+
+    const endedDifferentData = structuredClone(runtimeData);
+    endedDifferentData.competition.status = "ended";
+    endedDifferentData.activeAttempt!.answers[0] = {
+      id: "answer-1",
+      attemptId: "attempt-1",
+      competitionProblemId: "cp-1",
+      answerLatex: "100",
+      answerTextNormalized: "100",
+      statusFlag: "filled",
+      lastSavedAt: "2026-04-22T12:15:00.000Z",
+      clientUpdatedAt: "2026-04-22T12:15:00.000Z",
+    };
+
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/answer")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              code: "save_failed",
+              message: "Answer save failed.",
+              machineCode: "answer_write_conflict",
+              data: { lastSavedAt: "2026-04-22T12:15:00.000Z" },
+            }),
+            { status: 409 },
+          ),
+        );
+      }
+
+      if (url.endsWith("/submit")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              machineCode: "ok",
+              data: { attempt: { id: "attempt-1", status: "submitted" } },
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+
+      return Promise.resolve(new Response(JSON.stringify({ data: endedDifferentData }), { status: 200 }));
+    });
+
+    render(<ArenaExperience initialData={runtimeData} />);
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Your answer" }), {
+      target: { value: "42" },
+    });
+    window.dispatchEvent(new Event("focus"));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/differs from a newer saved answer on the server/i),
+      ).toBeInTheDocument();
+    });
+    const calledUrls = fetchMock.mock.calls.map(([input]) => String(input));
+    expect(calledUrls.some((url) => url.endsWith("/submit"))).toBe(false);
+    expect(routerPushMock).not.toHaveBeenCalled();
+    expect(screen.getByRole("textbox", { name: "Your answer" })).toHaveValue("42");
   });
 
   test("reconciles 409 answer_write_conflict on competition end and completes automatic submission", async () => {
@@ -2091,8 +2309,8 @@ describe("ArenaExperience", () => {
       id: "answer-1",
       attemptId: "attempt-1",
       competitionProblemId: "cp-1",
-      answerLatex: "100",
-      answerTextNormalized: "100",
+      answerLatex: "42",
+      answerTextNormalized: "42",
       statusFlag: "filled",
       lastSavedAt: "2026-04-22T12:05:00.000Z",
       clientUpdatedAt: "2026-04-22T12:05:00.000Z",
@@ -2168,9 +2386,16 @@ describe("ArenaExperience", () => {
     // Sibling dirty answer Q2 is preserved.
     expect(screen.getByRole("textbox", { name: "Your answer" })).toHaveValue("99");
 
-    // Switching back to Q1 must show server truth "100", not rejected "42".
+    // Switching back to Q1 confirms the server persisted matching value "42" and clears pending conflict.
     fireEvent.click(screen.getByRole("button", { name: "Q1 Filled" }));
-    expect(screen.getByRole("textbox", { name: "Your answer" })).toHaveValue("100");
+    expect(screen.getByRole("textbox", { name: "Your answer" })).toHaveValue("42");
+
+    fireEvent.click(screen.getByRole("button", { name: "Review & Submit" }));
+    await waitFor(() => {
+      expect(routerPushMock).toHaveBeenCalledWith(
+        "/mathlete/competition/competition-1/review?attemptId=attempt-1",
+      );
+    });
   });
 
   test("does not revert a newer committed edit when an older 409 conflict refresh resolves later", async () => {
