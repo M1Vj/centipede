@@ -64,6 +64,11 @@ type RuntimeAnswer = ArenaAttemptAnswer & {
 type ApplyPageDataOptions = {
   preservePending?: boolean;
   resetRequest?: boolean;
+  reconcilePending?: {
+    attemptId: string;
+    problemId: string;
+    revision: number;
+  };
 };
 
 type FlushSaveOptions = {
@@ -280,6 +285,11 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
     const preservePending = Boolean(options.preservePending && sameActiveAttempt);
     const nextAnswers = buildRuntimeAnswers(data);
 
+    if (!sameActiveAttempt) {
+      competitionEndHandledAttemptRef.current = null;
+      setCompetitionEndFinalization("idle");
+    }
+
     if (!preservePending) {
       clearPendingSaves();
       if (nextAttemptId) {
@@ -288,8 +298,15 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
         }
       }
     } else {
+      const reconcilePending = options.reconcilePending;
       for (const [problemId, pending] of Array.from(pendingSavesRef.current.entries())) {
-        if (pending.attemptId !== nextAttemptId) {
+        if (
+          pending.attemptId !== nextAttemptId ||
+          (reconcilePending &&
+            problemId === reconcilePending.problemId &&
+            pending.attemptId === reconcilePending.attemptId &&
+            pending.revision === reconcilePending.revision)
+        ) {
           if (pending.timeoutId !== null) {
             window.clearTimeout(pending.timeoutId);
           }
@@ -346,7 +363,19 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
     });
   }, [initialData]);
 
-  async function refreshState(options?: ApplyPageDataOptions) {
+  useEffect(() => {
+    const pendingSaves = pendingSavesRef.current;
+    return () => {
+      for (const pending of pendingSaves.values()) {
+        if (pending.timeoutId !== null) {
+          window.clearTimeout(pending.timeoutId);
+          pending.timeoutId = null;
+        }
+      }
+    };
+  }, []);
+
+  async function refreshState(options?: ApplyPageDataOptions): Promise<boolean> {
     setConnectionState("syncing");
     try {
       const response = await fetch(
@@ -359,16 +388,20 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
 
       if (!response.ok) {
         setConnectionState("offline");
-        return;
+        return false;
       }
 
       const payload = await readJson<{ data: ArenaPageData }>(response);
       applyPageData(payload.data, {
         preservePending: options?.preservePending ?? true,
+        resetRequest: options?.resetRequest,
+        reconcilePending: options?.reconcilePending,
       });
       setConnectionState("live");
+      return true;
     } catch {
       setConnectionState("offline");
+      return false;
     }
   }
 
@@ -407,8 +440,17 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
         break;
       }
 
-      for (const [problemId, pending] of pendingEntries) {
-        attemptedRevisions.set(problemId, pending.revision);
+      for (const [problemId] of pendingEntries) {
+        const currentPending = pendingSavesRef.current.get(problemId);
+        if (
+          !currentPending ||
+          currentPending.attemptId !== targetAttemptId ||
+          attemptedRevisions.get(problemId) === currentPending.revision
+        ) {
+          continue;
+        }
+
+        attemptedRevisions.set(problemId, currentPending.revision);
         const result = await flushSave(problemId, {
           ...options,
           attemptId: targetAttemptId,
@@ -525,7 +567,6 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
     try {
       const flushResult = await flushAllSaves({ attemptId });
       if (activeAttemptIdRef.current !== attemptId) {
-        setRequestState("idle");
         return;
       }
       if (!flushResult.ok) {
@@ -548,6 +589,9 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
         }),
       });
       const payload = await readJson<SubmitAttemptResponse>(response);
+      if (activeAttemptIdRef.current !== attemptId) {
+        return;
+      }
 
       if (!response.ok) {
         setCompetitionEndFinalization("error");
@@ -562,6 +606,9 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
       setRequestMessage(null);
       router.push(getFinalSubmissionPath(competitionId, submittedAttemptId));
     } catch {
+      if (activeAttemptIdRef.current !== attemptId) {
+        return;
+      }
       setCompetitionEndFinalization("error");
       setRequestState("error");
       setRequestMessage("Competition ended, but automatic submission failed. Check connection and try again.");
@@ -825,7 +872,6 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
 
     const flushResult = await flushAllSaves({ attemptId });
     if (activeAttemptIdRef.current !== attemptId) {
-      setRequestState("idle");
       return;
     }
     if (!flushResult.ok) {
@@ -953,7 +999,54 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
         const isSameAttempt = activeAttemptIdRef.current === attemptId;
         const isLatestRevision = answerRevisionRef.current.get(revisionKey) === revision;
 
-        if (!response.ok || payload.machineCode === "answer_write_conflict") {
+        if (payload.machineCode === "answer_write_conflict") {
+          if (!isSameAttempt || !isLatestRevision) {
+            return { ok: true, stale: true };
+          }
+
+          if (options?.keepalive) {
+            const currentPending = pendingSavesRef.current.get(problemId);
+            if (
+              currentPending &&
+              currentPending.attemptId === attemptId &&
+              currentPending.revision === revision
+            ) {
+              if (currentPending.timeoutId !== null) {
+                window.clearTimeout(currentPending.timeoutId);
+              }
+              pendingSavesRef.current.delete(problemId);
+            }
+            return { ok: true };
+          }
+
+          const refreshed = await refreshState({
+            preservePending: true,
+            reconcilePending: {
+              attemptId,
+              problemId,
+              revision,
+            },
+          });
+          if (refreshed) {
+            return { ok: true };
+          }
+
+          const supersededDuringRefresh =
+            activeAttemptIdRef.current === attemptId &&
+            answerRevisionRef.current.get(revisionKey) !== revision;
+          if (supersededDuringRefresh) {
+            return { ok: true, stale: true };
+          }
+
+          return {
+            ok: false,
+            message:
+              payload.message ??
+              "Could not reconcile your answer with the server. Check your connection and try again.",
+          };
+        }
+
+        if (!response.ok) {
           if (isSameAttempt && !isLatestRevision) {
             return { ok: true, stale: true };
           }
