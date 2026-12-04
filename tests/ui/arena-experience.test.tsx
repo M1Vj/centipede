@@ -902,4 +902,593 @@ describe("ArenaExperience", () => {
       expect(screen.getByRole("button", { name: "Review & Submit" })).toBeInTheDocument();
     });
   });
+
+  test.each(["network", "http"] as const)(
+    "blocks review navigation on %s save failure, keeps answer pending, surfaces error, and retries cleanly",
+    async (failureMode) => {
+      const runtimeData = buildPageData("arena_runtime");
+      runtimeData.activeAttempt = {
+        id: "attempt-1",
+        competitionId: "competition-1",
+        registrationId: "registration-1",
+        attemptNo: 1,
+        status: "in_progress",
+        startedAt: "2026-04-22T12:00:00.000Z",
+        submittedAt: null,
+        totalTimeSeconds: 0,
+        remainingSeconds: 1800,
+        effectiveAttemptDeadlineAt: "2026-04-22T12:30:00.000Z",
+        attemptBaseDeadlineAt: "2026-04-22T12:30:00.000Z",
+        scheduledCompetitionEndCapAt: "2026-04-22T13:00:00.000Z",
+        answers: [
+          {
+            id: "answer-1",
+            attemptId: "attempt-1",
+            competitionProblemId: "cp-1",
+            answerLatex: "",
+            answerTextNormalized: "",
+            statusFlag: "blank",
+            lastSavedAt: "",
+            clientUpdatedAt: "",
+          },
+        ],
+      };
+      runtimeData.latestAttempt = runtimeData.activeAttempt;
+
+      let answerAttempts = 0;
+      fetchMock.mockImplementation((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/answer")) {
+          answerAttempts += 1;
+          if (answerAttempts === 1) {
+            if (failureMode === "network") {
+              return Promise.reject(new TypeError("Failed to fetch"));
+            }
+            return Promise.resolve(
+              new Response(
+                JSON.stringify({ code: "save_failed", message: "Server rejected answer save." }),
+                { status: 500 },
+              ),
+            );
+          }
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({ machineCode: "ok", data: { lastSavedAt: "2026-04-22T12:06:00.000Z" } }),
+              { status: 200 },
+            ),
+          );
+        }
+
+        return Promise.resolve(new Response(JSON.stringify({ data: runtimeData }), { status: 200 }));
+      });
+
+      render(<ArenaExperience initialData={runtimeData} />);
+
+      fireEvent.change(screen.getByRole("textbox", { name: "Your answer" }), {
+        target: { value: "42" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Review & Submit" }));
+
+      await waitFor(() => {
+        expect(screen.getByText("Action blocked")).toBeInTheDocument();
+        expect(
+          screen.getByText(
+            failureMode === "network"
+              ? /Could not save your answer/i
+              : "Server rejected answer save.",
+          ),
+        ).toBeInTheDocument();
+      });
+      expect(routerPushMock).not.toHaveBeenCalled();
+      expect(screen.getByRole("textbox", { name: "Your answer" })).toHaveValue("42");
+
+      fireEvent.click(screen.getByRole("button", { name: "Review & Submit" }));
+
+      await waitFor(() => {
+        expect(routerPushMock).toHaveBeenCalledWith(
+          "/mathlete/competition/competition-1/review?attemptId=attempt-1",
+        );
+      });
+      const answerCalls = fetchMock.mock.calls.filter(([input]) => String(input).endsWith("/answer"));
+      expect(answerCalls).toHaveLength(2);
+      expect(JSON.parse(String(answerCalls[1]?.[1]?.body))).toMatchObject({
+        attemptId: "attempt-1",
+        competitionProblemId: "cp-1",
+        rawValue: "42",
+      });
+    },
+  );
+
+  test("blocks automatic submission when saving pending answers fails with HTTP error on competition end", async () => {
+    const runtimeData = buildPageData("arena_runtime");
+    runtimeData.activeAttempt = {
+      id: "attempt-1",
+      competitionId: "competition-1",
+      registrationId: "registration-1",
+      attemptNo: 1,
+      status: "in_progress",
+      startedAt: "2026-04-22T12:00:00.000Z",
+      submittedAt: null,
+      totalTimeSeconds: 0,
+      remainingSeconds: 900,
+      effectiveAttemptDeadlineAt: "2026-04-22T12:30:00.000Z",
+      attemptBaseDeadlineAt: "2026-04-22T12:30:00.000Z",
+      scheduledCompetitionEndCapAt: "2026-04-22T13:00:00.000Z",
+      answers: [
+        {
+          id: "answer-1",
+          attemptId: "attempt-1",
+          competitionProblemId: "cp-1",
+          answerLatex: "",
+          answerTextNormalized: "",
+          statusFlag: "blank",
+          lastSavedAt: "",
+          clientUpdatedAt: "",
+        },
+      ],
+    };
+    runtimeData.latestAttempt = runtimeData.activeAttempt;
+
+    const endedData = {
+      ...runtimeData,
+      competition: {
+        ...runtimeData.competition,
+        status: "ended" as const,
+      },
+    };
+    endedData.latestAttempt = endedData.activeAttempt;
+
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/answer")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ code: "save_failed", message: "Answer save failed on server." }),
+            { status: 500 },
+          ),
+        );
+      }
+
+      return Promise.resolve(new Response(JSON.stringify({ data: endedData }), { status: 200 }));
+    });
+
+    render(<ArenaExperience initialData={runtimeData} />);
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Your answer" }), {
+      target: { value: "42" },
+    });
+    window.dispatchEvent(new Event("focus"));
+
+    await waitFor(() => {
+      expect(screen.getByText("Action blocked")).toBeInTheDocument();
+      expect(screen.getByText("Answer save failed on server.")).toBeInTheDocument();
+      expect(screen.getByText(/Automatic submission could not complete/i)).toBeInTheDocument();
+    });
+
+    const calledUrls = fetchMock.mock.calls.map(([input]) => String(input));
+    expect(calledUrls.some((url) => url.endsWith("/answer"))).toBe(true);
+    expect(calledUrls.some((url) => url.endsWith("/submit"))).toBe(false);
+    expect(routerPushMock).not.toHaveBeenCalled();
+    expect(screen.getByRole("textbox", { name: "Your answer" })).toHaveValue("42");
+  });
+
+  test("ignores stale delayed save response so a newer edit is never overwritten or unmarked dirty", async () => {
+    vi.useFakeTimers();
+    const runtimeData = buildPageData("arena_runtime");
+    runtimeData.activeAttempt = {
+      id: "attempt-1",
+      competitionId: "competition-1",
+      registrationId: "registration-1",
+      attemptNo: 1,
+      status: "in_progress",
+      startedAt: "2026-04-22T12:00:00.000Z",
+      submittedAt: null,
+      totalTimeSeconds: 0,
+      remainingSeconds: 1800,
+      effectiveAttemptDeadlineAt: "2026-04-22T12:30:00.000Z",
+      attemptBaseDeadlineAt: "2026-04-22T12:30:00.000Z",
+      scheduledCompetitionEndCapAt: "2026-04-22T13:00:00.000Z",
+      answers: [
+        {
+          id: "answer-1",
+          attemptId: "attempt-1",
+          competitionProblemId: "cp-1",
+          answerLatex: "",
+          answerTextNormalized: "",
+          statusFlag: "blank",
+          lastSavedAt: "",
+          clientUpdatedAt: "",
+        },
+      ],
+    };
+    runtimeData.latestAttempt = runtimeData.activeAttempt;
+
+    const deferredFirstSave = Promise.withResolvers<Response>();
+    let answerCalls = 0;
+
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/answer")) {
+        answerCalls += 1;
+        if (answerCalls === 1) {
+          return deferredFirstSave.promise;
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ machineCode: "ok", data: { lastSavedAt: "2026-04-22T12:06:00.000Z" } }),
+            { status: 200 },
+          ),
+        );
+      }
+
+      return Promise.resolve(new Response(JSON.stringify({ data: runtimeData }), { status: 200 }));
+    });
+
+    render(<ArenaExperience initialData={runtimeData} />);
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Your answer" }), {
+      target: { value: "42" },
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(600);
+    });
+    expect(answerCalls).toBe(1);
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Your answer" }), {
+      target: { value: "420" },
+    });
+    expect(screen.getByRole("textbox", { name: "Your answer" })).toHaveValue("420");
+
+    await act(async () => {
+      deferredFirstSave.resolve(
+        new Response(
+          JSON.stringify({ machineCode: "ok", data: { lastSavedAt: "2026-04-22T12:05:00.000Z" } }),
+          { status: 200 },
+        ),
+      );
+      await Promise.resolve();
+    });
+
+    expect(screen.getByRole("textbox", { name: "Your answer" })).toHaveValue("420");
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Review & Submit" }));
+      await Promise.resolve();
+    });
+
+    const recordedAnswerCalls = fetchMock.mock.calls.filter(([input]) =>
+      String(input).endsWith("/answer"),
+    );
+    expect(recordedAnswerCalls).toHaveLength(2);
+    expect(JSON.parse(String(recordedAnswerCalls[0]?.[1]?.body))).toMatchObject({ rawValue: "42" });
+    expect(JSON.parse(String(recordedAnswerCalls[1]?.[1]?.body))).toMatchObject({ rawValue: "420" });
+    expect(routerPushMock).toHaveBeenCalledWith(
+      "/mathlete/competition/competition-1/review?attemptId=attempt-1",
+    );
+  });
+
+  test("preserves a second queued dirty answer when the first save fails with HTTP error and refreshes state", async () => {
+    const runtimeData = buildPageData("arena_runtime");
+    runtimeData.problems.push({
+      competitionProblemId: "cp-2",
+      competitionId: "competition-1",
+      problemId: "problem-2",
+      orderIndex: 2,
+      points: 5,
+      type: "numeric",
+      contentLatex: "3+3",
+      explanationLatex: "",
+      options: [],
+      imagePath: null,
+      tags: [],
+      difficulty: "easy",
+    });
+    runtimeData.activeAttempt = {
+      id: "attempt-1",
+      competitionId: "competition-1",
+      registrationId: "registration-1",
+      attemptNo: 1,
+      status: "in_progress",
+      startedAt: "2026-04-22T12:00:00.000Z",
+      submittedAt: null,
+      totalTimeSeconds: 0,
+      remainingSeconds: 1800,
+      effectiveAttemptDeadlineAt: "2026-04-22T12:30:00.000Z",
+      attemptBaseDeadlineAt: "2026-04-22T12:30:00.000Z",
+      scheduledCompetitionEndCapAt: "2026-04-22T13:00:00.000Z",
+      answers: [
+        {
+          id: "answer-1",
+          attemptId: "attempt-1",
+          competitionProblemId: "cp-1",
+          answerLatex: "",
+          answerTextNormalized: "",
+          statusFlag: "blank",
+          lastSavedAt: "",
+          clientUpdatedAt: "",
+        },
+        {
+          id: "answer-2",
+          attemptId: "attempt-1",
+          competitionProblemId: "cp-2",
+          answerLatex: "",
+          answerTextNormalized: "",
+          statusFlag: "blank",
+          lastSavedAt: "",
+          clientUpdatedAt: "",
+        },
+      ],
+    };
+    runtimeData.latestAttempt = runtimeData.activeAttempt;
+
+    const deferredFirstAnswer = Promise.withResolvers<Response>();
+    let cp1Calls = 0;
+
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/answer")) {
+        const body = JSON.parse(String(init?.body)) as { competitionProblemId: string };
+        if (body.competitionProblemId === "cp-1") {
+          cp1Calls += 1;
+          if (cp1Calls === 1) {
+            return deferredFirstAnswer.promise;
+          }
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({ machineCode: "ok", data: { lastSavedAt: "2026-04-22T12:07:00.000Z" } }),
+              { status: 200 },
+            ),
+          );
+        }
+
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ machineCode: "ok", data: { lastSavedAt: "2026-04-22T12:06:00.000Z" } }),
+            { status: 200 },
+          ),
+        );
+      }
+
+      return Promise.resolve(new Response(JSON.stringify({ data: runtimeData }), { status: 200 }));
+    });
+
+    render(<ArenaExperience initialData={runtimeData} />);
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Your answer" }), {
+      target: { value: "42" },
+    });
+    // Switching to Q2 flushes Q1 (held open) while letting us queue a dirty answer on Q2.
+    fireEvent.click(screen.getByRole("button", { name: "Q2 Blank" }));
+    await waitFor(() => expect(cp1Calls).toBe(1));
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Your answer" }), {
+      target: { value: "99" },
+    });
+    expect(screen.getByRole("textbox", { name: "Your answer" })).toHaveValue("99");
+
+    await act(async () => {
+      deferredFirstAnswer.resolve(
+        new Response(
+          JSON.stringify({ code: "save_failed", message: "Temporary write failure." }),
+          { status: 500 },
+        ),
+      );
+    });
+
+    await waitFor(() => {
+      expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith("/state"))).toBe(true);
+    });
+    // Q2 dirty answer must survive the HTTP-error refresh of Q1.
+    expect(screen.getByRole("textbox", { name: "Your answer" })).toHaveValue("99");
+
+    // Flushing via Review saves both preserved dirty answers (Q1 retry + Q2).
+    fireEvent.click(screen.getByRole("button", { name: "Review & Submit" }));
+
+    await waitFor(() => {
+      const answerBodies = fetchMock.mock.calls
+        .filter(([input]) => String(input).endsWith("/answer"))
+        .map(([, init]) => JSON.parse(String(init?.body)) as { competitionProblemId: string; rawValue: string });
+      expect(answerBodies).toContainEqual(
+        expect.objectContaining({ competitionProblemId: "cp-2", rawValue: "99" }),
+      );
+      expect(routerPushMock).toHaveBeenCalledWith(
+        "/mathlete/competition/competition-1/review?attemptId=attempt-1",
+      );
+    });
+  });
+
+  test("waits for a pre-existing in-flight autosave before closing on pagehide", async () => {
+    vi.useFakeTimers();
+    const runtimeData = buildPageData("arena_runtime");
+    runtimeData.activeAttempt = {
+      id: "attempt-1",
+      competitionId: "competition-1",
+      registrationId: "registration-1",
+      attemptNo: 1,
+      status: "in_progress",
+      startedAt: "2026-04-22T12:00:00.000Z",
+      submittedAt: null,
+      totalTimeSeconds: 0,
+      remainingSeconds: 1800,
+      effectiveAttemptDeadlineAt: "2026-04-22T12:30:00.000Z",
+      attemptBaseDeadlineAt: "2026-04-22T12:30:00.000Z",
+      scheduledCompetitionEndCapAt: "2026-04-22T13:00:00.000Z",
+      answers: [
+        {
+          id: "answer-1",
+          attemptId: "attempt-1",
+          competitionProblemId: "cp-1",
+          answerLatex: "",
+          answerTextNormalized: "",
+          statusFlag: "blank",
+          lastSavedAt: "",
+          clientUpdatedAt: "",
+        },
+      ],
+    };
+    runtimeData.latestAttempt = runtimeData.activeAttempt;
+
+    const deferredAutosave = Promise.withResolvers<Response>();
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/answer")) {
+        return deferredAutosave.promise;
+      }
+
+      return Promise.resolve(new Response(JSON.stringify({ data: runtimeData }), { status: 200 }));
+    });
+
+    const callsTo = (endpoint: string) =>
+      fetchMock.mock.calls.filter(([input]) => String(input).endsWith("/" + endpoint));
+
+    render(<ArenaExperience initialData={runtimeData} />);
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Your answer" }), {
+      target: { value: "42" },
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(600);
+    });
+    expect(callsTo("answer")).toHaveLength(1);
+    expect(callsTo("close")).toHaveLength(0);
+
+    fireEvent(window, new Event("pagehide"));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(callsTo("answer")).toHaveLength(1);
+    expect(callsTo("close")).toHaveLength(0);
+
+    await act(async () => {
+      deferredAutosave.resolve(
+        new Response(
+          JSON.stringify({ machineCode: "ok", data: { lastSavedAt: "2026-04-22T12:05:00.000Z" } }),
+          { status: 200 },
+        ),
+      );
+      await Promise.resolve();
+    });
+
+    expect(callsTo("close")).toHaveLength(1);
+    expect(callsTo("close")[0]?.[1]).toMatchObject({ keepalive: true });
+    expect(JSON.parse(String(callsTo("close")[0]?.[1]?.body))).toMatchObject({
+      attemptId: "attempt-1",
+    });
+  });
+
+  test("does not close a newly switched attempt when an earlier attempt's delayed close finishes", async () => {
+    const attemptAData = buildPageData("arena_runtime");
+    attemptAData.activeAttempt = {
+      id: "attempt-A",
+      competitionId: "competition-1",
+      registrationId: "registration-1",
+      attemptNo: 1,
+      status: "in_progress",
+      startedAt: "2026-04-22T12:00:00.000Z",
+      submittedAt: null,
+      totalTimeSeconds: 0,
+      remainingSeconds: 1800,
+      effectiveAttemptDeadlineAt: "2026-04-22T12:30:00.000Z",
+      attemptBaseDeadlineAt: "2026-04-22T12:30:00.000Z",
+      scheduledCompetitionEndCapAt: "2026-04-22T13:00:00.000Z",
+      answers: [
+        {
+          id: "answer-a1",
+          attemptId: "attempt-A",
+          competitionProblemId: "cp-1",
+          answerLatex: "",
+          answerTextNormalized: "",
+          statusFlag: "blank",
+          lastSavedAt: "",
+          clientUpdatedAt: "",
+        },
+      ],
+    };
+    attemptAData.latestAttempt = attemptAData.activeAttempt;
+
+    const attemptBData = buildPageData("arena_runtime");
+    attemptBData.activeAttempt = {
+      id: "attempt-B",
+      competitionId: "competition-1",
+      registrationId: "registration-1",
+      attemptNo: 2,
+      status: "in_progress",
+      startedAt: "2026-04-22T12:35:00.000Z",
+      submittedAt: null,
+      totalTimeSeconds: 0,
+      remainingSeconds: 1800,
+      effectiveAttemptDeadlineAt: "2026-04-22T13:05:00.000Z",
+      attemptBaseDeadlineAt: "2026-04-22T13:05:00.000Z",
+      scheduledCompetitionEndCapAt: "2026-04-22T13:30:00.000Z",
+      answers: [
+        {
+          id: "answer-b1",
+          attemptId: "attempt-B",
+          competitionProblemId: "cp-1",
+          answerLatex: "",
+          answerTextNormalized: "",
+          statusFlag: "blank",
+          lastSavedAt: "",
+          clientUpdatedAt: "",
+        },
+      ],
+    };
+    attemptBData.latestAttempt = attemptBData.activeAttempt;
+
+    const deferredSaveA = Promise.withResolvers<Response>();
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/answer")) {
+        const body = JSON.parse(String(init?.body)) as { attemptId: string };
+        if (body.attemptId === "attempt-A") {
+          return deferredSaveA.promise;
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ machineCode: "ok", data: { lastSavedAt: "2026-04-22T12:36:00.000Z" } }),
+            { status: 200 },
+          ),
+        );
+      }
+
+      return Promise.resolve(new Response(JSON.stringify({ data: attemptBData }), { status: 200 }));
+    });
+
+    const callsTo = (endpoint: string) =>
+      fetchMock.mock.calls.filter(([input]) => String(input).endsWith("/" + endpoint));
+
+    const { rerender } = render(<ArenaExperience initialData={attemptAData} />);
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Your answer" }), {
+      target: { value: "42" },
+    });
+    fireEvent(window, new Event("pagehide"));
+
+    await waitFor(() => expect(callsTo("answer")).toHaveLength(1));
+    expect(callsTo("close")).toHaveLength(0);
+
+    // Switch active attempt while attempt-A's save-before-close is still in flight.
+    rerender(<ArenaExperience initialData={attemptBData} />);
+    expect(screen.getByRole("textbox", { name: "Your answer" })).toHaveValue("");
+
+    // Resolve attempt-A's delayed save; close must target attempt-A, never attempt-B.
+    await act(async () => {
+      deferredSaveA.resolve(
+        new Response(
+          JSON.stringify({ machineCode: "ok", data: { lastSavedAt: "2026-04-22T12:05:00.000Z" } }),
+          { status: 200 },
+        ),
+      );
+    });
+
+    await waitFor(() => expect(callsTo("close")).toHaveLength(1));
+    const closeBodies = callsTo("close").map(
+      ([, init]) => JSON.parse(String(init?.body)) as { attemptId: string },
+    );
+    expect(closeBodies).toEqual([{ attemptId: "attempt-A" }]);
+    expect(screen.getByRole("textbox", { name: "Your answer" })).toHaveValue("");
+  });
 });
