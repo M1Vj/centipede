@@ -8,15 +8,30 @@ export default defineConfig({
     },
   },
   test: {
-    include: ["tests/**/*.test.ts", "tests/**/*.test.tsx"],
-    exclude: ["e2e/**"],
-    environment: "node",
+    setupFiles: ["./tests/setup.ts"],
     environmentOptions: {
       jsdom: {
         url: "http://localhost:3000",
       },
     },
-    environmentMatchGlobs: [["tests/ui/**/*.test.tsx", "jsdom"]],
-    setupFiles: ["./tests/setup.ts"],
+    projects: [
+      {
+        extends: true,
+        test: {
+          name: "node",
+          include: ["tests/**/*.test.{ts,tsx}"],
+          exclude: ["tests/ui/**/*.test.tsx"],
+          environment: "node",
+        },
+      },
+      {
+        extends: true,
+        test: {
+          name: "ui",
+          include: ["tests/ui/**/*.test.tsx"],
+          environment: "jsdom",
+        },
+      },
+    ],
   },
 });

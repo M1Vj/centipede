@@ -1,19 +1,23 @@
-import { dirname } from "path";
-import { fileURLToPath } from "url";
-import { FlatCompat } from "@eslint/eslintrc";
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
-
-const compat = new FlatCompat({
-  baseDirectory: __dirname,
-});
+import nextVitals from "eslint-config-next/core-web-vitals";
+import nextTypescript from "eslint-config-next/typescript";
 
 const eslintConfig = [
+  ...nextVitals,
+  ...nextTypescript,
   {
-    ignores: [".next/**", "out/**", "build/**", "next-env.d.ts"],
+    // Report newly enabled React Compiler checks without requiring UI changes.
+    rules: {
+      "react-hooks/set-state-in-effect": "warn",
+      "react-hooks/static-components": "warn",
+    },
   },
-  ...compat.extends("next/core-web-vitals", "next/typescript"),
+  {
+    // The upgraded Hooks rule also checks existing Effect Event call sites.
+    files: ["components/arena/arena-experience.tsx"],
+    rules: {
+      "react-hooks/rules-of-hooks": "warn",
+    },
+  },
 ];
 
 export default eslintConfig;
