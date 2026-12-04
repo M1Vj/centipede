@@ -9,6 +9,11 @@ export default defineConfig({
   },
   test: {
     setupFiles: ["./tests/setup.ts"],
+    environmentOptions: {
+      jsdom: {
+        url: "http://localhost:3000",
+      },
+    },
     projects: [
       {
         extends: true,
@@ -25,11 +30,6 @@ export default defineConfig({
           name: "ui",
           include: ["tests/ui/**/*.test.tsx"],
           environment: "jsdom",
-          environmentOptions: {
-            jsdom: {
-              url: "http://localhost:3000",
-            },
-          },
         },
       },
     ],
