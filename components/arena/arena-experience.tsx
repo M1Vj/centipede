@@ -64,6 +64,7 @@ type RuntimeAnswer = ArenaAttemptAnswer & {
 type ApplyPageDataOptions = {
   preservePending?: boolean;
   resetRequest?: boolean;
+  fromRefresh?: boolean;
   reconcilePending?: {
     attemptId: string;
     problemId: string;
@@ -222,6 +223,9 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
   });
   const activeAttemptIdRef = useRef<string | null>(initialData.activeAttempt?.id ?? null);
   const answerRevisionRef = useRef<Map<string, number>>(new Map());
+  const lastClientUpdatedAtMsRef = useRef<Map<string, number>>(new Map());
+  const refreshSeqRef = useRef(0);
+  const lastAppliedRefreshSeqRef = useRef(0);
   const pendingSavesRef = useRef<Map<string, PendingSave>>(new Map());
   const inFlightSavesRef = useRef<Set<InFlightSave>>(new Set());
   const closingIntervalRef = useRef<Map<string, Promise<void>>>(new Map());
@@ -255,6 +259,20 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
     return nextRevision;
   }
 
+  function nextMonotonicClientUpdatedAt(
+    attemptId: string,
+    problemId: string,
+    existingClientUpdatedAt?: string,
+  ) {
+    const key = getAnswerRevisionKey(attemptId, problemId);
+    const lastLocalMs = lastClientUpdatedAtMsRef.current.get(key) ?? 0;
+    const existingMs = existingClientUpdatedAt ? Date.parse(existingClientUpdatedAt) : Number.NaN;
+    const floorMs = Number.isNaN(existingMs) ? lastLocalMs : Math.max(lastLocalMs, existingMs);
+    const nextMs = Math.max(Date.now(), floorMs + 1);
+    lastClientUpdatedAtMsRef.current.set(key, nextMs);
+    return new Date(nextMs).toISOString();
+  }
+
   function buildRuntimeAnswers(data: ArenaPageData) {
     const nextAnswers = new Map<string, RuntimeAnswer>();
 
@@ -282,8 +300,13 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
     const previousAttemptId = activeAttemptIdRef.current;
     const nextAttemptId = data.activeAttempt?.id ?? null;
     const sameActiveAttempt = Boolean(nextAttemptId && previousAttemptId === nextAttemptId);
+    const attemptTransitioned = previousAttemptId !== null && previousAttemptId !== nextAttemptId;
     const preservePending = Boolean(options.preservePending && sameActiveAttempt);
     const nextAnswers = buildRuntimeAnswers(data);
+
+    if (!options.fromRefresh) {
+      lastAppliedRefreshSeqRef.current = ++refreshSeqRef.current;
+    }
 
     if (!sameActiveAttempt) {
       competitionEndHandledAttemptRef.current = null;
@@ -299,6 +322,26 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
       }
     } else {
       const reconcilePending = options.reconcilePending;
+      // Preserve any already-committed local save that is strictly newer than this snapshot.
+      for (const [problemId, snapshotAnswer] of nextAnswers.entries()) {
+        if (reconcilePending && problemId === reconcilePending.problemId) {
+          continue;
+        }
+        const previousAnswer = answersRef.current.get(problemId);
+        if (!previousAnswer || previousAnswer.attemptId !== nextAttemptId || !previousAnswer.lastSavedAt) {
+          continue;
+        }
+        const prevMs = previousAnswer.clientUpdatedAt
+          ? Date.parse(previousAnswer.clientUpdatedAt)
+          : Number.NaN;
+        const snapMs = snapshotAnswer.clientUpdatedAt
+          ? Date.parse(snapshotAnswer.clientUpdatedAt)
+          : Number.NaN;
+        if (!Number.isNaN(prevMs) && (Number.isNaN(snapMs) || prevMs > snapMs)) {
+          nextAnswers.set(problemId, previousAnswer);
+        }
+      }
+
       for (const [problemId, pending] of Array.from(pendingSavesRef.current.entries())) {
         if (
           pending.attemptId !== nextAttemptId ||
@@ -348,7 +391,7 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
     );
     setRemainingSeconds(data.activeAttempt?.remainingSeconds ?? 0);
 
-    if (options.resetRequest) {
+    if (options.resetRequest || attemptTransitioned) {
       setRequestState("idle");
       setRequestMessage(null);
     }
@@ -376,6 +419,7 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
   }, []);
 
   async function refreshState(options?: ApplyPageDataOptions): Promise<boolean> {
+    const requestSeq = ++refreshSeqRef.current;
     setConnectionState("syncing");
     try {
       const response = await fetch(
@@ -387,20 +431,44 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
       );
 
       if (!response.ok) {
-        setConnectionState("offline");
+        if (requestSeq >= lastAppliedRefreshSeqRef.current) {
+          setConnectionState("offline");
+        }
         return false;
       }
 
       const payload = await readJson<{ data: ArenaPageData }>(response);
+      if (requestSeq < lastAppliedRefreshSeqRef.current) {
+        if (options?.reconcilePending) {
+          const { attemptId, problemId, revision } = options.reconcilePending;
+          const currentPending = pendingSavesRef.current.get(problemId);
+          if (
+            currentPending &&
+            currentPending.attemptId === attemptId &&
+            currentPending.revision === revision
+          ) {
+            if (currentPending.timeoutId !== null) {
+              window.clearTimeout(currentPending.timeoutId);
+            }
+            pendingSavesRef.current.delete(problemId);
+          }
+        }
+        return true;
+      }
+
+      lastAppliedRefreshSeqRef.current = requestSeq;
       applyPageData(payload.data, {
         preservePending: options?.preservePending ?? true,
         resetRequest: options?.resetRequest,
+        fromRefresh: true,
         reconcilePending: options?.reconcilePending,
       });
       setConnectionState("live");
       return true;
     } catch {
-      setConnectionState("offline");
+      if (requestSeq >= lastAppliedRefreshSeqRef.current) {
+        setConnectionState("offline");
+      }
       return false;
     }
   }
@@ -1145,13 +1213,18 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
     statusFlag: AnswerStatusFlag,
     attemptId: string,
     revision: number,
+    existingClientUpdatedAt?: string,
   ) {
     const current = pendingSavesRef.current.get(problem.competitionProblemId);
     if (current && current.timeoutId !== null) {
       window.clearTimeout(current.timeoutId);
     }
 
-    const clientUpdatedAt = new Date().toISOString();
+    const clientUpdatedAt = nextMonotonicClientUpdatedAt(
+      attemptId,
+      problem.competitionProblemId,
+      existingClientUpdatedAt,
+    );
     const timeoutId = window.setTimeout(() => {
       void flushSave(problem.competitionProblemId, { attemptId }).catch(() => undefined);
     }, 600);
@@ -1196,7 +1269,7 @@ export function ArenaExperience({ initialData }: ArenaExperienceProps) {
       return;
     }
     const revision = bumpAnswerRevision(attemptId, problem.competitionProblemId);
-    queueSave(problem, value, nextStatusFlag, attemptId, revision);
+    queueSave(problem, value, nextStatusFlag, attemptId, revision, existing?.clientUpdatedAt);
   }
 
   const answers = answersState;

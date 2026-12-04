@@ -172,36 +172,40 @@ describe("ArenaExperience", () => {
 
   test("shows local tab-switch warning after sustained focus loss without logging an offense", async () => {
     vi.useFakeTimers();
-    vi.spyOn(document, "hasFocus").mockReturnValue(false);
-    const data = buildPageData("arena_runtime");
-    data.activeAttempt = {
-      id: "attempt-1",
-      competitionId: "competition-1",
-      registrationId: "registration-1",
-      attemptNo: 1,
-      status: "in_progress",
-      startedAt: "2026-04-22T12:00:00.000Z",
-      submittedAt: null,
-      totalTimeSeconds: 0,
-      remainingSeconds: 3600,
-      effectiveAttemptDeadlineAt: "2026-04-22T13:00:00.000Z",
-      attemptBaseDeadlineAt: "2026-04-22T13:00:00.000Z",
-      scheduledCompetitionEndCapAt: "2026-04-22T13:00:00.000Z",
-      answers: [],
-    };
+    const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    try {
+      const data = buildPageData("arena_runtime");
+      data.activeAttempt = {
+        id: "attempt-1",
+        competitionId: "competition-1",
+        registrationId: "registration-1",
+        attemptNo: 1,
+        status: "in_progress",
+        startedAt: "2026-04-22T12:00:00.000Z",
+        submittedAt: null,
+        totalTimeSeconds: 0,
+        remainingSeconds: 3600,
+        effectiveAttemptDeadlineAt: "2026-04-22T13:00:00.000Z",
+        attemptBaseDeadlineAt: "2026-04-22T13:00:00.000Z",
+        scheduledCompetitionEndCapAt: "2026-04-22T13:00:00.000Z",
+        answers: [],
+      };
 
-    render(<ArenaExperience initialData={data} />);
+      render(<ArenaExperience initialData={data} />);
 
-    window.dispatchEvent(new Event("blur"));
+      window.dispatchEvent(new Event("blur"));
 
-    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+      expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
 
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1500);
-    });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1500);
+      });
 
-    expect(screen.getByRole("alertdialog")).toHaveTextContent("Warning: Focus Lost");
-    expect(fetchMock).not.toHaveBeenCalled();
+      expect(screen.getByRole("alertdialog")).toHaveTextContent("Warning: Focus Lost");
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      hasFocusSpy.mockRestore();
+    }
   });
 
   test("shows a prominent notice when the latest attempt was auto-submitted", () => {
@@ -1874,5 +1878,80 @@ describe("ArenaExperience", () => {
     });
 
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  test("resets requestState when attempt transitions away during Review flush (409 attempt_not_in_progress)", async () => {
+    const runtimeData = buildPageData("arena_runtime");
+    runtimeData.activeAttempt = {
+      id: "attempt-1",
+      competitionId: "competition-1",
+      registrationId: "registration-1",
+      attemptNo: 1,
+      status: "in_progress",
+      startedAt: "2026-04-22T12:00:00.000Z",
+      submittedAt: null,
+      totalTimeSeconds: 0,
+      remainingSeconds: 1800,
+      effectiveAttemptDeadlineAt: "2026-04-22T12:30:00.000Z",
+      attemptBaseDeadlineAt: "2026-04-22T12:30:00.000Z",
+      scheduledCompetitionEndCapAt: "2026-04-22T13:00:00.000Z",
+      answers: [
+        {
+          id: "answer-1",
+          attemptId: "attempt-1",
+          competitionProblemId: "cp-1",
+          answerLatex: "",
+          answerTextNormalized: "",
+          statusFlag: "blank",
+          lastSavedAt: "",
+          clientUpdatedAt: "",
+        },
+      ],
+    };
+    runtimeData.latestAttempt = runtimeData.activeAttempt;
+
+    const preEntryAfterTransition = buildPageData("pre_entry");
+    preEntryAfterTransition.activeAttempt = null;
+    preEntryAfterTransition.latestAttempt = null;
+    preEntryAfterTransition.attemptsRemaining = 1;
+
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/answer")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              code: "save_failed",
+              message: "Attempt is no longer in progress.",
+              machineCode: "attempt_not_in_progress",
+            }),
+            { status: 409 },
+          ),
+        );
+      }
+
+      return Promise.resolve(
+        new Response(JSON.stringify({ data: preEntryAfterTransition }), { status: 200 }),
+      );
+    });
+
+    render(<ArenaExperience initialData={runtimeData} />);
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Your answer" }), {
+      target: { value: "42" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Review & Submit" }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Start competition" })).toBeInTheDocument();
+    });
+
+    expect(routerPushMock).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Withdraw registration" })).toBeEnabled();
+
+    for (const checkbox of screen.getAllByRole("checkbox")) {
+      fireEvent.click(checkbox);
+    }
+    expect(screen.getByRole("button", { name: "Start competition" })).toBeEnabled();
   });
 });
